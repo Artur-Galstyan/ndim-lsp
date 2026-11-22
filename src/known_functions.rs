@@ -79,6 +79,8 @@ pub fn classify_known_function(target: &ResolvedTarget) -> Option<KnownFunction>
             "extract" => Some(KnownFunction::Extract),
             "compress" => Some(KnownFunction::Compress),
             "histogram" => Some(KnownFunction::Histogram),
+            "histogram2d" => Some(KnownFunction::Histogram2d),
+            "partition" | "argpartition" => Some(KnownFunction::Partition),
             "median" | "nanmedian" => Some(KnownFunction::Reduction { axis: 1, keepdims: Some(4), q: None }),
             "quantile" | "percentile" | "nanquantile" | "nanpercentile" => {
                 Some(KnownFunction::Reduction { axis: 2, keepdims: Some(6), q: Some(1) })
@@ -380,6 +382,7 @@ fn classify_array_function(name: &str) -> Option<KnownFunction> {
         "triu" => Some(KnownFunction::Triu),
         "tril" => Some(KnownFunction::Tril),
         "meshgrid" => Some(KnownFunction::Meshgrid),
+        "cov" | "corrcoef" => Some(KnownFunction::Cov),
         "vstack" | "row_stack" => Some(KnownFunction::Vstack),
         "hstack" => Some(KnownFunction::Hstack),
         "dstack" => Some(KnownFunction::Dstack),
@@ -1306,7 +1309,10 @@ fn apply_known_rule(
         }
         KnownFunction::Argwhere => apply_known_argwhere(args, shapes),
         // `(hist, bin_edges)`: a tuple, not one array.
-        KnownFunction::Histogram | KnownFunction::TorchSort => Ok(None),
+        KnownFunction::Histogram | KnownFunction::Histogram2d | KnownFunction::TorchSort => Ok(None),
+        KnownFunction::Cov => apply_known_cov(args, shapes),
+        KnownFunction::Partition => apply_known_partition(args, shapes),
+        KnownFunction::LinalgSvd => apply_known_singular_values(args, shapes),
         KnownFunction::Cross => apply_known_cross(args, shapes),
         KnownFunction::TorchCross => apply_known_torch_cross(args, shapes),
         KnownFunction::LinalgSolve => apply_known_linalg_solve(args, shapes),
@@ -5977,6 +5983,225 @@ pub fn apply_known_linalg_lstsq_solution(
         return None;
     }
     Some(solution)
+}
+
+/// Whether every keyword of `args` is in `known` and no argument is starred.
+fn only_keywords(args: &[CallArgument], known: &[&str]) -> bool {
+    args.iter().all(|arg| match arg {
+        CallArgument::Positional { value } => !value.starts_with('*'),
+        CallArgument::Keyword { name, .. } => known.contains(&name.as_str()),
+    })
+}
+
+/// `cov`/`corrcoef` of `[r, c]`: `[r, r]` (rows are the variables, the default
+/// and torch) or `[c, c]` for `rowvar=False`. numpy squeezes the result, so a
+/// 1-D input or one variable gives `[]`. A second array `y` adds variables.
+fn apply_known_cov(args: &[CallArgument], shapes: &dyn ShapeLookup) -> Result<Option<Vec<String>>, String> {
+    let known = ["m", "x", "input", "y", "rowvar", "bias", "ddof", "fweights", "aweights", "dtype", "correction"];
+    if !only_keywords(args, &known) || nth_positional_or_keyword(args, 1, &["y"]).is_some_and(|y| y.trim() != "None") {
+        return Ok(None);
+    }
+    let rowvar = match nth_positional_or_keyword(args, 2, &["rowvar"]).map(str::trim) {
+        None | Some("True" | "1") => true,
+        Some("False" | "0") => false,
+        Some(_) => return Ok(None),
+    };
+    let Some(input) = nth_positional_or_keyword(args, 0, &["m", "x", "input"]).and_then(|name| shapes.shape(name)) else {
+        return Ok(None);
+    };
+    let variables = match input.as_slice() {
+        [_] => return Ok(Some(Vec::new())),
+        [rows, columns] => if rowvar { rows } else { columns },
+        _ => return Ok(None),
+    };
+    // A sum or a `min(1, n)` can be 1. A plain name is a size like any other.
+    let word = variables.replace(FREE_DIM, "");
+    match proven_size(variables) {
+        Some(1) => Ok(Some(Vec::new())),
+        None if !word.chars().all(|c| c.is_alphanumeric() || c == '_') => Ok(None),
+        _ => Ok(Some(vec![variables.clone(), variables.clone()])),
+    }
+}
+
+/// `partition(a, kth, axis=-1)` keeps the shape of `a`. `axis=None` flattens
+/// in numpy and fails in jax, so only an integer axis gives a shape.
+fn apply_known_partition(args: &[CallArgument], shapes: &dyn ShapeLookup) -> Result<Option<Vec<String>>, String> {
+    if !only_keywords(args, &["a", "kth", "axis", "kind", "order"]) || nth_positional_or_keyword(args, 1, &["kth"]).is_none() {
+        return Ok(None);
+    }
+    let Some(input) = nth_positional_or_keyword(args, 0, &["a"]).and_then(|name| shapes.shape(name)) else {
+        return Ok(None);
+    };
+    let rank = input.len() as i64;
+    let axis = match nth_positional_or_keyword(args, 2, &["axis"]) {
+        None => -1,
+        Some(axis) => match axis.trim().parse::<i64>() {
+            Ok(axis) => axis,
+            Err(_) => return Ok(None),
+        },
+    };
+    let in_range = (-rank..rank).contains(&axis) && !has_variadic_dim(input);
+    Ok(in_range.then(|| input.clone()))
+}
+
+/// `svd(a, compute_uv=False)`: the singular values `[..., min(m, n)]`. With
+/// `compute_uv` the call gives a tuple (`tuple_outputs`).
+fn apply_known_singular_values(args: &[CallArgument], shapes: &dyn ShapeLookup) -> Result<Option<Vec<String>>, String> {
+    let uv = nth_positional_or_keyword(args, 2, &["compute_uv"]).and_then(parse_bool);
+    if uv != Some(false) || !only_keywords(args, &["a", "full_matrices", "compute_uv", "hermitian"]) {
+        return Ok(None);
+    }
+    let Some(input) = nth_positional_or_keyword(args, 0, &["a"]).and_then(|name| shapes.shape(name)) else {
+        return Ok(None);
+    };
+    let [batch @ .., m, n] = input.as_slice() else {
+        return Ok(None);
+    };
+    if has_variadic_dim(input) {
+        return Ok(None);
+    }
+    Ok(Some(batch.iter().cloned().chain([numeric_min_dim(m, n)]).collect()))
+}
+
+/// The arrays of a call that returns a tuple, numpy semantics (`torch` for a
+/// torch call): `svd`, `qr`, `eig`/`eigh`, `slogdet`, `lstsq`, `meshgrid`,
+/// `histogram`, `histogram2d`. `None` when an option is no literal the rule
+/// reads, or the options make the call return one array. An item that depends
+/// on the data is `None`: the residuals of `lstsq`, and its rank and singular
+/// values in torch, where the driver decides them.
+pub fn tuple_outputs(
+    known: &KnownFunction,
+    args: &[CallArgument],
+    shapes: &dyn ShapeLookup,
+    torch: bool,
+) -> Option<Vec<Option<Vec<String>>>> {
+    let matrix = || {
+        let shape = shapes.shape(nth_positional_or_keyword(args, 0, &["a", "A"])?)?;
+        let [batch @ .., m, n] = shape.as_slice() else {
+            return None;
+        };
+        (!has_variadic_dim(shape)).then(|| (batch.to_vec(), m.clone(), n.clone()))
+    };
+    let with = |batch: &[String], dims: &[&String]| -> Option<Vec<String>> {
+        Some(batch.iter().cloned().chain(dims.iter().map(|dim| (*dim).clone())).collect())
+    };
+    let count = |value: &str| value.trim().parse::<u64>().ok().filter(|count| *count > 0);
+    match known {
+        KnownFunction::Meshgrid => {
+            if !only_keywords(args, &["indexing", "sparse", "copy"])
+                || !flag_unset(args, usize::MAX, "sparse")
+            {
+                return None;
+            }
+            let indexing = match nth_positional_or_keyword(args, usize::MAX, &["indexing"]) {
+                None if torch => "ij",
+                None => "xy",
+                Some(value) => string_text(value.trim())?,
+            };
+            let mut lens = Vec::new();
+            for name in positional_arg_values(args) {
+                let [len] = shapes.shape(&name)?.as_slice() else {
+                    return None;
+                };
+                lens.push(len.clone());
+            }
+            match indexing {
+                "xy" if lens.len() >= 2 => lens.swap(0, 1),
+                "xy" | "ij" => {}
+                _ => return None,
+            }
+            let items = positional_arg_values(args).len();
+            (items > 0).then(|| vec![Some(lens); items])
+        }
+        KnownFunction::LinalgSvd => {
+            if !only_keywords(args, &["a", "A", "full_matrices", "compute_uv", "hermitian", "driver"])
+                || nth_positional_or_keyword(args, 2, &["compute_uv"]).is_some_and(|uv| parse_bool(uv) != Some(true))
+            {
+                return None;
+            }
+            let full = parse_bool(nth_positional_or_keyword(args, 1, &["full_matrices"]).unwrap_or("True"))?;
+            let (batch, m, n) = matrix()?;
+            let k = numeric_min_dim(&m, &n);
+            Some(if full {
+                vec![with(&batch, &[&m, &m]), with(&batch, &[&k]), with(&batch, &[&n, &n])]
+            } else {
+                vec![with(&batch, &[&m, &k]), with(&batch, &[&k]), with(&batch, &[&k, &n])]
+            })
+        }
+        KnownFunction::LinalgQr => {
+            if !only_keywords(args, &["a", "A", "mode"]) {
+                return None;
+            }
+            let mode = match nth_positional_or_keyword(args, 1, &["mode"]) {
+                None => "reduced",
+                Some(mode) => string_text(mode.trim())?,
+            };
+            let (batch, m, n) = matrix()?;
+            let k = numeric_min_dim(&m, &n);
+            match mode {
+                "reduced" => Some(vec![with(&batch, &[&m, &k]), with(&batch, &[&k, &n])]),
+                "complete" => Some(vec![with(&batch, &[&m, &m]), with(&batch, &[&m, &n])]),
+                _ => None,
+            }
+        }
+        KnownFunction::LinalgEig => {
+            if !only_keywords(args, &["a", "A", "UPLO", "symmetrize_input"]) {
+                return None;
+            }
+            let (batch, m, n) = matrix()?;
+            (!dims_conflict(&m, &n)).then(|| vec![with(&batch, &[&n]), with(&batch, &[&n, &n])])
+        }
+        KnownFunction::LinalgSlogdet => {
+            if !only_keywords(args, &["a", "A"]) {
+                return None;
+            }
+            let (batch, m, n) = matrix()?;
+            (!dims_conflict(&m, &n)).then(|| vec![Some(batch.clone()), Some(batch)])
+        }
+        KnownFunction::LinalgLstsq => {
+            if !only_keywords(args, &["a", "b", "A", "B", "rcond", "numpy_resid", "driver"]) {
+                return None;
+            }
+            let a = shapes.shape(nth_positional_or_keyword(args, 0, &["a", "A"])?)?;
+            let b = shapes.shape(nth_positional_or_keyword(args, 1, &["b", "B"])?)?;
+            let solution = apply_known_linalg_lstsq_solution(a, b);
+            let sizes = match a.as_slice() {
+                [m, n] if !torch && solution.is_some() => vec![Some(Vec::new()), Some(vec![numeric_min_dim(m, n)])],
+                _ => vec![None, None],
+            };
+            Some([solution, None].into_iter().chain(sizes).collect())
+        }
+        KnownFunction::Histogram => {
+            if !only_keywords(args, &["a", "bins", "range", "density", "weights"]) {
+                return None;
+            }
+            let bins = nth_positional_or_keyword(args, 1, &["bins"]).unwrap_or("10");
+            let edges = match count(bins) {
+                Some(bins) => (bins + 1).to_string(),
+                None => match shapes.shape(bins.trim())?.as_slice() {
+                    [edges] if proven_size(edges).is_some_and(|edges| edges >= 2) => edges.clone(),
+                    _ => return None,
+                },
+            };
+            Some(vec![Some(vec![add_to_dim(&edges, -1)]), Some(vec![edges])])
+        }
+        KnownFunction::Histogram2d => {
+            if !only_keywords(args, &["x", "y", "bins", "range", "density", "weights"]) {
+                return None;
+            }
+            let bins = nth_positional_or_keyword(args, 2, &["bins"]).unwrap_or("10");
+            let (x, y) = match count(bins) {
+                Some(bins) => (bins, bins),
+                None => match parse_shape_value(bins)?.as_slice() {
+                    [x, y] => (count(x)?, count(y)?),
+                    _ => return None,
+                },
+            };
+            let edges = |bins: u64| Some(vec![(bins + 1).to_string()]);
+            Some(vec![Some(vec![x.to_string(), y.to_string()]), edges(x), edges(y)])
+        }
+        _ => None,
+    }
 }
 
 /// `einops.einsum(*operands, pattern)` — same equation-based semantics as

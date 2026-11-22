@@ -8023,13 +8023,17 @@ mod linalg_tuple_unpacking_tests {
     }
 
     #[test]
-    fn test_svd_with_keyword_skips() {
-        // Non-default modes aren't modelled; must skip, not guess.
+    fn test_svd_reads_a_literal_mode_only() {
+        // jax: a [5, 7] with full_matrices=False gives u [5, 5], vt [5, 7].
         let code = "import jax.numpy as jnp\ndef f(a: Float[Array, \"n d\"]):\n    u, s, vt = jnp.linalg.svd(a, full_matrices=False)";
         let analysis = analyze(code);
 
         assert!(analysis.errors.is_empty());
-        assert_eq!(find_shape(&analysis, "u"), None);
+        assert_eq!(find_shape(&analysis, "u"), Some(&shape(&["n", "min(n,d)"])));
+        assert_eq!(find_shape(&analysis, "vt"), Some(&shape(&["min(n,d)", "d"])));
+
+        let code = "import jax.numpy as jnp\ndef f(a: Float[Array, \"n d\"], full: bool):\n    u, s, vt = jnp.linalg.svd(a, full_matrices=full)";
+        assert_eq!(find_shape(&analyze(code), "u"), None);
     }
 }
 
@@ -18108,6 +18112,187 @@ def pools(x: Float[Array, "batch 28 28 8"]):
             ("q3", Some(&["batch", "28", "28", "8"])),
             ("q4", Some(&["batch", "1", "1", "8"])),
             ("q5", None),
+        ];
+        for (name, want) in wants {
+            assert_eq!(found(name), want.map(shape), "{name}");
+        }
+    }
+
+    /// numpy grids, statistics, and the options of linalg (`oracle/check.py`
+    /// runs this source): `meshgrid` (`xy` swaps, torch defaults to `ij`),
+    /// `mgrid`/`ogrid`, `cov`, `histogram`, `partition`, the tuples of `svd`,
+    /// `qr`, `eigh`, `lstsq`, and `np.newaxis`.
+    #[test]
+    fn numpy_grids_statistics_and_linalg_options() {
+        let source = r#"import numpy as np
+import jax.numpy as jnp
+import torch
+from numpy import newaxis, mgrid
+from jaxtyping import Array, Float
+from torch import Tensor
+
+
+def grids(a: Float[np.ndarray, "n"], b: Float[np.ndarray, "m"], k: int):
+    gx, gy = np.meshgrid(a, b)
+    hx, hy = np.meshgrid(a, b, indexing="ij")
+    sx, sy = np.meshgrid(a, b, sparse=True)
+    p3, q3, r3 = np.meshgrid(a, b, a)
+    whole = np.meshgrid(a, b)
+    first = np.meshgrid(a, b)[0]
+    m1 = np.mgrid[0:4, 0:6]
+    m2 = np.mgrid[0:4]
+    m3 = np.mgrid[1:10:2, 0:3]
+    m4 = np.mgrid[0:1:5j, 0:3]
+    m5 = np.mgrid[0:1:0.25]
+    m6 = mgrid[0:k]
+    yy, xx = np.mgrid[0:4, 0:6]
+    oy, ox = np.ogrid[0:4, 0:6]
+    jm = jnp.mgrid[0:3, 0:2]
+    return gx
+
+
+def torch_grids(a: Float[Tensor, "n"], b: Float[Tensor, "m"]):
+    tx, ty = torch.meshgrid(a, b, indexing="ij")
+    ux, uy = torch.meshgrid(a, b, indexing="xy")
+    return tx
+
+
+def stats(x: Float[np.ndarray, "n d"], v: Float[np.ndarray, "n"], flag: bool):
+    c1 = np.cov(x)
+    c2 = np.cov(x, rowvar=False)
+    c3 = np.cov(v)
+    c4 = np.cov(x, x)
+    c5 = np.cov(x, rowvar=flag)
+    c6 = np.corrcoef(x.T)
+    c7 = np.cov(x[:1])
+    c8 = jnp.cov(jnp.asarray(x), rowvar=False)
+    c9 = torch.cov(torch.from_numpy(x))
+    return c1
+
+
+def hist(x: Float[np.ndarray, "n d"], v: Float[np.ndarray, "n"]):
+    h1, e1 = np.histogram(v)
+    h2, e2 = np.histogram(x, 3, density=True)
+    h3, e3 = np.histogram(v, bins="auto")
+    edges = np.linspace(0.0, 1.0, 6)
+    h4, e4 = np.histogram(v, bins=edges)
+    h5, xe5, ye5 = np.histogram2d(v, v, bins=(3, 4))
+    h6, xe6, ye6 = np.histogram2d(v, v, 8)
+    pair = np.histogram(v, 5)
+    counts = np.histogram(v, 5)[0]
+    return h1
+
+
+def parts(x: Float[np.ndarray, "n d"], k: int):
+    pa1 = np.partition(x, 2)
+    pa2 = np.argpartition(-x, k, axis=-2)
+    pa3 = np.argpartition(x, 2, axis=None)
+    pa4 = jnp.partition(jnp.asarray(x), 1, axis=0)
+    return pa1
+
+
+def decompositions(a: Float[np.ndarray, "n d"], s: Float[np.ndarray, "b d d"], v: Float[np.ndarray, "n"], full: bool):
+    u1, s1, vt1 = np.linalg.svd(a, full_matrices=False)
+    u2, s2, vt2 = np.linalg.svd(a, full_matrices=full)
+    sv1 = np.linalg.svd(s, compute_uv=False)
+    q1, r1 = np.linalg.qr(a, mode="complete")
+    rr = np.linalg.qr(a, mode="r")
+    w1, ev1 = np.linalg.eigh(s)
+    w2 = jnp.linalg.eigh(jnp.asarray(a).T @ jnp.asarray(a))[1]
+    sign, logdet = np.linalg.slogdet(s)
+    x1, res1, rank1, sing1 = np.linalg.lstsq(a, v, rcond=None)
+    x2 = np.linalg.lstsq(a, v, rcond=None)[0]
+    return u1
+
+
+def torch_decompositions(a: Float[Tensor, "n d"], w: Float[Tensor, "n k"]):
+    tu, ts, tvh = torch.linalg.svd(a, full_matrices=False)
+    tq, tr = torch.linalg.qr(a, mode="r")
+    tsol, tres, trank, tsing = torch.linalg.lstsq(a, w)
+    return tu
+
+
+class Holder:
+    newaxis = 0
+
+
+def axes(x: Float[np.ndarray, "n d"], y: Float[Array, "n d"]):
+    a1 = x[:, np.newaxis, :]
+    a2 = x[..., newaxis]
+    a3 = y[jnp.newaxis, :, jnp.newaxis]
+    a4 = x[Holder().newaxis]
+    return a1
+"#;
+        let analysis = analyze(source);
+        assert!(analysis.errors.is_empty(), "{:?}", analysis.errors);
+        let found = |name: &str| analysis.scopes.iter().find_map(|scope| scope.shapes.get(name)).cloned();
+        let wants: [(&str, Option<&[&str]>); 66] = [
+            ("gx", Some(&["m", "n"])),
+            ("hy", Some(&["n", "m"])),
+            ("sx", None),
+            ("r3", Some(&["m", "n", "n"])),
+            ("whole", None),
+            ("first", Some(&["m", "n"])),
+            ("m1", Some(&["2", "4", "6"])),
+            ("m2", Some(&["4"])),
+            ("m3", Some(&["2", "5", "3"])),
+            ("m4", Some(&["2", "5", "3"])),
+            ("m5", None),
+            ("m6", Some(&["k"])),
+            ("xx", Some(&["4", "6"])),
+            ("oy", Some(&["4", "1"])),
+            ("ox", Some(&["1", "6"])),
+            ("jm", Some(&["2", "3", "2"])),
+            ("tx", Some(&["n", "m"])),
+            ("uy", Some(&["m", "n"])),
+            ("c1", Some(&["n", "n"])),
+            ("c2", Some(&["d", "d"])),
+            ("c3", Some(&[])),
+            ("c4", None),
+            ("c5", None),
+            ("c6", Some(&["d", "d"])),
+            ("c7", None),
+            ("c8", Some(&["d", "d"])),
+            ("c9", Some(&["n", "n"])),
+            ("h1", Some(&["10"])),
+            ("e1", Some(&["11"])),
+            ("e2", Some(&["4"])),
+            ("h3", None),
+            ("h4", Some(&["5"])),
+            ("h5", Some(&["3", "4"])),
+            ("ye5", Some(&["5"])),
+            ("h6", Some(&["8", "8"])),
+            ("pair", None),
+            ("counts", Some(&["5"])),
+            ("pa1", Some(&["n", "d"])),
+            ("pa2", Some(&["n", "d"])),
+            ("pa3", None),
+            ("pa4", Some(&["n", "d"])),
+            ("u1", Some(&["n", "min(n,d)"])),
+            ("vt1", Some(&["min(n,d)", "d"])),
+            ("u2", None),
+            ("sv1", Some(&["b", "d"])),
+            ("q1", Some(&["n", "n"])),
+            ("r1", Some(&["n", "d"])),
+            ("rr", None),
+            ("w1", Some(&["b", "d"])),
+            ("ev1", Some(&["b", "d", "d"])),
+            ("w2", Some(&["d", "d"])),
+            ("logdet", Some(&["b"])),
+            ("x1", Some(&["d"])),
+            ("res1", None),
+            ("rank1", Some(&[])),
+            ("sing1", Some(&["min(n,d)"])),
+            ("x2", Some(&["d"])),
+            ("tvh", Some(&["min(n,d)", "d"])),
+            ("tq", None),
+            ("tsol", Some(&["d", "k"])),
+            ("trank", None),
+            ("tsing", None),
+            ("a1", Some(&["n", "1", "d"])),
+            ("a2", Some(&["n", "d", "1"])),
+            ("a3", Some(&["1", "n", "1", "d"])),
+            ("a4", None),
         ];
         for (name, want) in wants {
             assert_eq!(found(name), want.map(shape), "{name}");

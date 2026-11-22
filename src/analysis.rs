@@ -7,7 +7,7 @@ use tree_sitter::Node;
 use crate::imports::{ImportScopes, is_imported};
 use crate::known_functions::{
     parse_shape_value,
-    apply_known_function, apply_known_kthvalue_shape, apply_known_linalg_lstsq_solution,
+    apply_known_function, apply_known_kthvalue_shape,
     apply_known_reduction, apply_known_topk_shape, apply_method_call, classify_known_function,
     joins_variadic_shape,
     classify_method_call, compute_array_split_shapes, compute_chunk_shapes,
@@ -2152,6 +2152,9 @@ fn tuple_element(node: Node, value: Node, ctx: &mut ShapeCtx) -> Option<Option<V
             return Some(tuple_index(node, value, len, ctx.text).map(|_| element));
         }
         "call" if is_torch_pair_call(value, ctx) => torch_pair_items(value, scope_idx, ctx),
+        "call" if let Some((known, resolved)) = known_tuple_function(value, ctx) => {
+            known_tuple_items(&known, &resolved, value, scope_idx, ctx)
+        }
         "call" => {
             let callee = user_callee(value, ctx).filter(|callee| returns_tuple(callee, ctx))?;
             user_tuple_items(value, &callee, scope_idx, ctx)
@@ -2212,6 +2215,16 @@ fn shape_of_unary(node: Node, ctx: &mut ShapeCtx) -> Option<Vec<String>> {
 /// negative step on a torch tensor, which torch refuses.
 fn shape_of_subscript(node: Node, ctx: &mut ShapeCtx) -> Option<Vec<String>> {
     let value_node = node.child_by_field_name("value")?;
+    if let Some((open, mut sizes)) = grid_sizes(node, value_node, ctx) {
+        return match sizes.len() {
+            1 => Some(sizes),
+            _ if open => None,
+            count => {
+                sizes.insert(0, count.to_string());
+                Some(sizes)
+            }
+        };
+    }
     if let Some(element) = tuple_element(node, value_node, ctx) {
         return element;
     }
@@ -2238,9 +2251,14 @@ fn subscript_shape(node: Node, value_node: Node, input_shape: Vec<String>, ctx: 
 
     // Axes consumed by indices that map onto an input axis (everything except
     // `None`/newaxis and the ellipsis itself). The ellipsis fills the rest.
+    let new_axes: Vec<bool> = indices
+        .iter()
+        .map(|index| index.kind() == "none" || is_library_attribute(*index, "newaxis", ctx))
+        .collect();
     let consuming = indices
         .iter()
-        .filter(|n| !matches!(n.kind(), "none" | "ellipsis"))
+        .zip(&new_axes)
+        .filter(|(n, new_axis)| n.kind() != "ellipsis" && !**new_axis)
         .count();
     let ellipsis_axes = rank.saturating_sub(consuming);
 
@@ -2258,11 +2276,13 @@ fn subscript_shape(node: Node, value_node: Node, input_shape: Vec<String>, ctx: 
         // Before the variadic dim, the axis counts from the start, and after an
         // ellipsis from the end. Elsewhere only a slice of all items is proven.
         let unplaced = variadic.is_some_and(|at| if past_ellipsis { axis <= at } else { axis >= at });
-        let before = idx.kind() == "none" && !past_ellipsis && variadic == Some(axis);
+        let none = new_axes[position];
+        let before = none && !past_ellipsis && variadic == Some(axis);
         if unplaced && !before && !matches!(idx.kind(), "slice" | "ellipsis") {
             return None;
         }
         match idx.kind() {
+            _ if none => out.push("1".to_string()),
             "ellipsis" => {
                 past_ellipsis = true;
                 for _ in 0..ellipsis_axes {
@@ -2270,7 +2290,6 @@ fn subscript_shape(node: Node, value_node: Node, input_shape: Vec<String>, ctx: 
                     axis += 1;
                 }
             }
-            "none" => out.push("1".to_string()),
             "slice" => {
                 let orig = input_shape.get(axis)?;
                 let parts = slice_parts(*idx, ctx.text);
@@ -2333,6 +2352,76 @@ fn subscript_shape(node: Node, value_node: Node, input_shape: Vec<String>, ctx: 
     }
 
     Some(out)
+}
+
+/// The size of each axis of `np.mgrid[0:h, 0:w]` or `np.ogrid[...]` (with
+/// `true` for `ogrid`): the size of `arange(start, stop, step)`, and a step
+/// `5j` is the count 5. A bound must be an integer or a plain name, and the
+/// step an integer.
+fn grid_sizes(node: Node, value: Node, ctx: &ShapeCtx) -> Option<(bool, Vec<String>)> {
+    let open = match ctx.text.get(value.byte_range())? {
+        text if text.ends_with("mgrid") && is_library_attribute(value, "mgrid", ctx) => false,
+        text if text.ends_with("ogrid") && is_library_attribute(value, "ogrid", ctx) => true,
+        _ => return None,
+    };
+    let scope_idx = ctx.links.scope_index.lookup(node.start_byte())?;
+    let mut cursor = node.walk();
+    let mut sizes = Vec::new();
+    for index in node.named_children(&mut cursor).filter(|child| child.id() != value.id() && child.kind() != "comment") {
+        if index.kind() != "slice" {
+            return None;
+        }
+        let [start, stop, step] = slice_parts(index, ctx.text);
+        if let Some(count) = step.strip_suffix('j') {
+            sizes.push(count.parse::<u64>().ok()?.to_string());
+            continue;
+        }
+        let bound = |text: &str| text.parse::<i64>().is_ok() || (!text.is_empty() && text.chars().all(|c| c.is_alphanumeric() || c == '_'));
+        let start = if start.is_empty() { "0" } else { start };
+        let step = if step.is_empty() { "1" } else { step };
+        if !bound(start) || !bound(stop) || step.parse::<i64>().ok().is_none_or(|step| step == 0) {
+            return None;
+        }
+        let args: Vec<CallArgument> =
+            [start, stop, step].iter().map(|value| CallArgument::Positional { value: value.to_string() }).collect();
+        let shape = apply_known_function(&KnownFunction::Arange, &args, &ctx.scope_shapes(scope_idx)).ok()??;
+        let [size] = <[String; 1]>::try_from(ctx.with_free_argument_dims(shape, &args, index.start_byte())).ok()?;
+        sizes.push(size);
+    }
+    (!sizes.is_empty()).then_some((open, sizes))
+}
+
+/// The arrays of `yy, xx = np.mgrid[0:h, 0:w]` (each `[h, w]`) and of
+/// `oy, ox = np.ogrid[0:h, 0:w]` (`[h, 1]` and `[1, w]`).
+fn grid_items(node: Node, ctx: &ShapeCtx) -> Option<Vec<Vec<String>>> {
+    let (open, sizes) = grid_sizes(node, node.child_by_field_name("value")?, ctx)?;
+    if sizes.len() < 2 {
+        return None;
+    }
+    Some(
+        (0..sizes.len())
+            .map(|axis| match open {
+                true => (0..sizes.len()).map(|at| if at == axis { sizes[at].clone() } else { "1".to_string() }).collect(),
+                false => sizes.clone(),
+            })
+            .collect(),
+    )
+}
+
+/// Whether `node` is the attribute `name` of numpy or jax.numpy through the
+/// imports (`np.newaxis`, `jnp.mgrid`), or a name imported from them.
+fn is_library_attribute(node: Node, name: &str, ctx: &ShapeCtx) -> bool {
+    if !matches!(node.kind(), "attribute" | "identifier") {
+        return false;
+    }
+    let Some(text) = ctx.text.get(node.byte_range()).filter(|text| text.ends_with(name)) else {
+        return false;
+    };
+    let resolved = resolve_call_target(text, ctx.imports.at(node.start_byte()));
+    match resolved.parts.split_last() {
+        Some((last, module)) => last == name && (module == ["numpy"] || module == ["jax", "numpy"]),
+        None => false,
+    }
 }
 
 /// The text of the start, the stop, and the step of a `slice` node. An absent
@@ -6982,6 +7071,7 @@ fn tuple_rhs_shapes(
             array_rows(&shape, targets)
         }
         // `aw, ax, ay, az = jnp.moveaxis(a, -1, 0)` and `u, v = a.T`.
+        "subscript" if let Some(items) = grid_items(rhs, ctx) => fit_pieces(items, targets),
         "attribute" | "subscript" => expression_rows(rhs, targets, ctx),
         "call" => {
             let func = rhs.child_by_field_name("function")?;
@@ -7317,22 +7407,6 @@ fn tuple_rhs_shapes(
                 return Some(vec![None; n_targets]);
             }
 
-            // `solution, residuals, rank, sv = torch.linalg.lstsq(A, B)` (or
-            // any prefix of that tuple) — only `solution`'s shape is
-            // derivable; the rest are algorithm/data-dependent.
-            if matches!(known, Some(KnownFunction::LinalgLstsq)) {
-                let args = raw_args()?;
-                let mut positionals = positional_values(&args);
-                let a_name = positionals.next()?;
-                let b_name = positionals.next()?;
-                let a_shape = ctx.resolve_shape(a_name, scope_idx)?;
-                let b_shape = ctx.resolve_shape(b_name, scope_idx)?;
-                let solution = apply_known_linalg_lstsq_solution(&a_shape, &b_shape)?;
-                let mut result = vec![Some(solution)];
-                result.resize(n_targets, None);
-                return Some(result);
-            }
-
             if matches!(
                 known,
                 Some(
@@ -7367,26 +7441,11 @@ fn tuple_rhs_shapes(
                 return Some(shapes);
             }
 
-            // Multi-output linear algebra + meshgrid (v1: default modes only —
-            // any keyword argument like full_matrices/mode/indexing skips).
-            if matches!(
-                known,
-                Some(
-                    KnownFunction::LinalgSvd
-                        | KnownFunction::LinalgQr
-                        | KnownFunction::LinalgEig
-                        | KnownFunction::LinalgSlogdet
-                        | KnownFunction::Meshgrid
-                )
-            ) {
-                let args = raw_args()?;
-                if args
-                    .iter()
-                    .any(|a| matches!(a, CallArgument::Keyword { .. }))
-                {
-                    return None;
-                }
-                return linalg_tuple_shapes(&known?, &args, n_targets, scope_idx, ctx);
+            // `u, s, vt = np.linalg.svd(a, full_matrices=False)`, `q, r = qr(a)`,
+            // `w, v = eigh(x.T @ x)`, `x, res, rank, sv = lstsq(a, b)`,
+            // `gx, gy = meshgrid(a, b)`, `hist, edges = histogram(x, bins=10)`.
+            if let Some(known) = known.as_ref().filter(|known| is_tuple_function(known)) {
+                return fit_pieces_some(known_tuple_items(known, &resolved, rhs, scope_idx, ctx)?, targets);
             }
 
             // `values, indices = torch.topk(x, 3)` / `torch.chunk(x, 3)` /
@@ -7689,96 +7748,42 @@ fn tuple_multi_output_shapes(
     }
 }
 
-/// `min(a, b)` as a dim: computed when both concrete, `a` when they match
-/// textually, an opaque `min(a,b)` symbol otherwise.
-fn min_dim(a: &str, b: &str) -> String {
-    if let (Ok(x), Ok(y)) = (a.parse::<usize>(), b.parse::<usize>()) {
-        return x.min(y).to_string();
-    }
-    if a == b {
-        return a.to_string();
-    }
-    format!("{FREE_DIM}min({},{})", a, b)
+fn is_tuple_function(known: &KnownFunction) -> bool {
+    matches!(
+        known,
+        KnownFunction::LinalgSvd
+            | KnownFunction::LinalgQr
+            | KnownFunction::LinalgEig
+            | KnownFunction::LinalgSlogdet
+            | KnownFunction::LinalgLstsq
+            | KnownFunction::Meshgrid
+            | KnownFunction::Histogram
+            | KnownFunction::Histogram2d
+    )
 }
 
-/// Per-target shapes for multi-output linalg calls and meshgrid, default
-/// modes only (numpy semantics):
-/// - `u, s, vt = svd(a)`: a (m, n) → (m, m), (min(m,n),), (n, n)
-/// - `q, r = qr(a)`: a (m, n) → (m, min(m,n)), (min(m,n), n)
-/// - `evals, evecs = eig/eigh(a)`: a (…, n) → (n,), (n, n)
-/// - `gx, gy = meshgrid(xs, ys)`: 'xy' indexing → both (ny, nx)
-fn linalg_tuple_shapes(
-    known: &KnownFunction,
-    args: &[CallArgument],
-    n_targets: usize,
-    scope_idx: usize,
-    ctx: &ShapeCtx,
-) -> Option<Vec<Option<Vec<String>>>> {
-    let positionals: Vec<&str> = positional_values(args).collect();
+/// The known function of `call` when it returns a tuple.
+fn known_tuple_function(call: Node, ctx: &ShapeCtx) -> Option<(KnownFunction, ResolvedTarget)> {
+    let func = call.child_by_field_name("function")?;
+    let resolved = resolve_call_target(ctx.text.get(func.byte_range())?, ctx.imports.at(func.start_byte()));
+    let known = classify_known_function(&resolved).filter(is_tuple_function)?;
+    Some((known, resolved))
+}
 
-    match known {
-        KnownFunction::Meshgrid => {
-            if positionals.len() != n_targets {
-                return None;
-            }
-            let mut lens = Vec::with_capacity(positionals.len());
-            for name in &positionals {
-                let shape = ctx.resolve_shape(name, scope_idx)?;
-                let [len] = shape.as_slice() else {
-                    return None;
-                };
-                lens.push(len.clone());
-            }
-            // Default 'xy' indexing swaps the first two axes.
-            if lens.len() >= 2 {
-                lens.swap(0, 1);
-            }
-            Some(vec![Some(lens); n_targets])
-        }
-        _ => {
-            let input = positionals.first()?;
-            let shape = ctx.resolve_shape(input, scope_idx)?;
-            let [m, n] = shape.as_slice() else {
-                return None;
-            };
-            match known {
-                KnownFunction::LinalgSvd => {
-                    if n_targets != 3 {
-                        return None;
-                    }
-                    let k = min_dim(m, n);
-                    Some(vec![
-                        Some(vec![m.clone(), m.clone()]),
-                        Some(vec![k]),
-                        Some(vec![n.clone(), n.clone()]),
-                    ])
-                }
-                KnownFunction::LinalgQr => {
-                    if n_targets != 2 {
-                        return None;
-                    }
-                    let k = min_dim(m, n);
-                    Some(vec![
-                        Some(vec![m.clone(), k.clone()]),
-                        Some(vec![k, n.clone()]),
-                    ])
-                }
-                KnownFunction::LinalgEig => {
-                    if n_targets != 2 {
-                        return None;
-                    }
-                    Some(vec![
-                        Some(vec![n.clone()]),
-                        Some(vec![n.clone(), n.clone()]),
-                    ])
-                }
-                KnownFunction::LinalgSlogdet if n_targets == 2 && !dims_conflict(m, n) => {
-                    Some(vec![Some(Vec::new()), Some(Vec::new())])
-                }
-                _ => None,
-            }
-        }
-    }
+/// The items of the tuple that the known `call` returns (`tuple_outputs`),
+/// with inline array arguments resolved.
+fn known_tuple_items(
+    known: &KnownFunction,
+    resolved: &ResolvedTarget,
+    call: Node,
+    scope_idx: usize,
+    ctx: &mut ShapeCtx,
+) -> Option<Vec<Option<Vec<String>>>> {
+    let args_node = call.child_by_field_name("arguments")?;
+    let raw_args = extract_call_arguments(args_node, ctx.text).ok()?;
+    let args = resolve_call_args(raw_args, args_node, scope_idx, ctx)?;
+    let torch = resolved.parts.first().is_some_and(|root| root == "torch");
+    crate::known_functions::tuple_outputs(known, &args, &ctx.scope_shapes(scope_idx), torch)
 }
 
 /// Collect the inner expression nodes from return_statement, yield, and

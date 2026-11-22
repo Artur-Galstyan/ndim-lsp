@@ -1654,6 +1654,34 @@ Truth-driven gaps (2026-11-22, each shape checked by `oracle/check.py`):
   floor((H + lo + hi - w) / s) + 1; a name gives nothing.
 - Open: a pair-tuple Conv padding `((1, 2), (0, 0))`, a `return a if c else
   b`, and a padding name bound to nested tuples.
+- NumPy grids, statistics, and linalg options. The tuple functions
+  (`is_tuple_function`: `svd`, `qr`, `eig`/`eigh`, `slogdet`, `lstsq`,
+  `meshgrid`, `histogram`, `histogram2d`) give their items through
+  `tuple_outputs` with inline arguments resolved (`eigh(x.T @ x)`), for an
+  unpack and for `f(x)[i]` (`known_tuple_function`); one name for the call
+  stays unknown. Batch dims stay in front. `svd` reads a literal
+  `full_matrices` (False: `[m, k]`, `[k]`, `[k, n]`, k = min(m, n));
+  `compute_uv=False` is one array `[..., k]`. `qr` reads `mode` "reduced" or
+  "complete" (`[m, m]`, `[m, n]`); "r" and "raw" give nothing (torch "r" is a
+  pair with an empty Q). `lstsq`: solution, residuals unknown (data
+  dependent), rank `[]` and singular values `[min(m, n)]` only for numpy and
+  jax (the torch driver decides them). `meshgrid` of 1-D arrays: `xy` swaps
+  the first two dims, torch defaults to `ij`; the old rule swapped for torch
+  too (a wrong shape). `sparse=True` gives nothing. `np.mgrid[0:h, 0:w]` is
+  `[2, h, w]` and unpacks to `[h, w]` each, `np.ogrid` to `[h, 1]` and
+  `[1, w]` (`grid_sizes`: the `arange` rule, `5j` is a count, a float step
+  or an expression bound gives nothing). `np.newaxis` and `jnp.newaxis`
+  (through the imports, `is_library_attribute`) are `None` in a subscript.
+  `cov`/`corrcoef` (`Cov`): `[r, r]`, `rowvar=False` `[c, c]`, a 1-D input
+  or one variable `[]` (numpy squeezes); a `y`, a `rowvar` name, or a
+  variable count that is no plain name (`min(1, n)`) give nothing.
+  `histogram`: an int B (default 10) gives `[B]`, `[B + 1]`, an edges array
+  of proven length L gives `[L - 1]`, `[L]`, a string gives nothing.
+  `histogram2d`: B or `(b1, b2)` gives `[b1, b2]`, `[b1 + 1]`, `[b2 + 1]`.
+  `partition`/`argpartition` keep the shape for an integer axis; `axis=None`
+  gives nothing.
+- Open: `np.stack(np.meshgrid(...))`, `meshgrid(..., sparse=True)`, and a
+  `bins` name that holds an integer.
 
 Test rule from the same audit: an expected shape in a test must come from the
 real library, not from the belief of the author. Eight tests asserted a wrong

@@ -1403,6 +1403,11 @@ pub enum KnownFunction {
     Extract,
     Compress,
     Histogram,
+    Histogram2d,
+    /// `cov`/`corrcoef`: `[v, v]` for `v` variables.
+    Cov,
+    /// `partition`/`argpartition`: the input shape (axis after `kth`).
+    Partition,
     // linear algebra
     Cross,
     TorchCross,
