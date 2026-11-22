@@ -1500,6 +1500,11 @@ reductions, `jax.grad(f)(x)` (`shape_of_inline_grad`), `x.at[i].get()`
 `oracle/.venv` has jax 0.12.1. `oracle/check.py` also lists the arrays of a
 real run that have no shape from the tool (`no_shape` in the report).
 
+All gates in one command: `sh oracle/gates.sh` (tests, clippy, outside truth on
+the test sources, the real JAX cases, stress markers, internal names, the four
+real projects, and the speed as information). It prints PASS or FAIL for each
+gate. Run it before each commit of an analyzer change.
+
 Test rule from the same audit: an expected shape in a test must come from the
 real library, not from the belief of the author. Eight tests asserted a wrong
 behavior as correct (`cumsum` without axis, `expand_as` to a wrong target,
