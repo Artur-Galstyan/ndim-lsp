@@ -1626,14 +1626,23 @@ fn apply_known_flax_pool(
         return Ok(None);
     }
 
-    let same = match nth_positional_or_keyword(args, 3, &["padding"]) {
-        None => false,
-        Some(padding) => match string_text(padding).map(str::to_ascii_uppercase).as_deref() {
-            Some("VALID") => false,
-            Some("SAME" | "SAME_LOWER") => true,
-            _ => return Ok(None),
-        },
-    };
+    // `Some(pairs)` for an explicit `((lo, hi), ...)`, `None` for SAME.
+    let mut pads = Some(vec![(0, 0); window.len()]);
+    if let Some(padding) = nth_positional_or_keyword(args, 3, &["padding"]) {
+        match string_text(padding).map(str::to_ascii_uppercase).as_deref() {
+            Some("VALID") => {}
+            Some("SAME" | "SAME_LOWER") => pads = None,
+            Some(_) => return Ok(None),
+            None => match parse_nested_int_tuples(padding) {
+                Some(pairs)
+                    if pairs.len() == window.len() && pairs.iter().all(|pair| pair.len() == 2 && pair.iter().all(|&pad| pad >= 0)) =>
+                {
+                    pads = Some(pairs.iter().map(|pair| (pair[0], pair[1])).collect());
+                }
+                _ => return Ok(None),
+            },
+        }
+    }
 
     let spatial_rank = window.len();
     if input_shape.len() < spatial_rank + 1 {
@@ -1658,7 +1667,11 @@ fn apply_known_flax_pool(
         if s <= 0 {
             return Ok(None);
         }
-        let count = if same { same_size(d, s) } else { Some(window_count(d, w, s).unwrap_or(0)) };
+        let count = match &pads {
+            None => same_size(d, s),
+            Some(pads) if pads[i] == (0, 0) => Some(window_count(d, w, s).unwrap_or(0)),
+            Some(pads) => padded_size(d, pads[i].0, pads[i].1).and_then(|padded| window_count(padded, w, s)),
+        };
         let Some(count) = count else {
             return Ok(None);
         };

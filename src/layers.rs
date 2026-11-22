@@ -129,7 +129,7 @@ fn classify_layer_text(call: &ResolvedCallSignature) -> Option<LayerKind> {
         "Dense" => Some(LayerKind::Dense {
             features: call.bindings.get("features")?.clone(),
         }),
-        "Conv" if is_flax_module => {
+        "Conv" | "ConvTranspose" if is_flax_module => {
             let features = call.bindings.get("features")?.clone();
             let kernel_size = call.bindings.get("kernel_size")?;
             // Spatial rank from the kernel tuple: (3, 3) → 2, scalar → 1.
@@ -138,27 +138,26 @@ fn classify_layer_text(call: &ResolvedCallSignature) -> Option<LayerKind> {
             } else {
                 1
             };
-            // v1 models only the default stride-1 / SAME-padding case.
-            if let Some(strides) = call.bindings.get("strides")
-                && parse_dim_sequence(strides)
-                    .unwrap_or_else(|| vec![strides.clone()])
-                    .iter()
-                    .any(|s| !s.is_empty() && s != "1")
+            if ["input_dilation", "kernel_dilation", "feature_group_count", "transpose_kernel"]
+                .iter()
+                .any(|name| call.bindings.contains_key(*name))
             {
-                return None;
-            }
-            if call.bindings.contains_key("input_dilation") || call.bindings.contains_key("kernel_dilation") {
                 return None;
             }
             Some(LayerKind::FlaxConv {
                 features,
                 spatial_rank,
                 kernel_size: kernel_size.clone(),
+                strides: match call.bindings.get("strides").map(|strides| strides.trim()) {
+                    None | Some("None") => "1".to_string(),
+                    Some(strides) => strides.to_string(),
+                },
                 padding: if call.bindings.contains_key("padding") {
                     padding_argument(call)
                 } else {
                     "\"SAME\"".to_string()
                 },
+                transpose: owner == "ConvTranspose",
             })
         }
         "MaxPool1d" | "MaxPool2d" | "MaxPool3d" | "AvgPool1d" | "AvgPool2d" | "AvgPool3d" => {
@@ -277,6 +276,10 @@ fn classify_layer_text(call: &ResolvedCallSignature) -> Option<LayerKind> {
             if is_flax_module && !call.bindings.contains_key("out_features") =>
         {
             Some(LayerKind::ShapePreserving { name: owner.to_string() })
+        }
+        // The output is the query with its last dim replaced, as `Dense` does.
+        "MultiHeadDotProductAttention" | "MultiHeadAttention" | "SelfAttention" if is_flax_module => {
+            Some(LayerKind::Dense { features: call.bindings.get("out_features")?.clone() })
         }
         name if SHAPE_PRESERVING_LAYERS.contains(&name) => Some(LayerKind::ShapePreserving {
             name: owner.to_string(),
@@ -533,12 +536,16 @@ pub(crate) fn map_layer_dims(kind: LayerKind, f: &dyn Fn(&str) -> String) -> Lay
             features,
             spatial_rank,
             kernel_size,
+            strides,
             padding,
+            transpose,
         } => LayerKind::FlaxConv {
             features: f(&features),
             spatial_rank,
             kernel_size: f(&kernel_size),
+            strides: f(&strides),
             padding: f(&padding),
+            transpose,
         },
         LayerKind::Pool {
             name,
@@ -764,6 +771,7 @@ fn known_layer_signature(parts: &[String]) -> Option<PythonCallableSignature> {
         "Conv" if framework == "flax" => {
             &["self", "features", "kernel_size", "strides", "padding", "input_dilation", "kernel_dilation"]
         }
+        "ConvTranspose" if framework == "flax" => &["self", "features", "kernel_size", "strides", "padding", "kernel_dilation"],
         "Linear" => &["self", "in_features", "out_features", "use_bias"],
         "Embedding" => &["self", "num_embeddings", "embedding_size"],
         "Embed" if framework == "flax" => &["self", "num_embeddings", "features"],
@@ -2088,34 +2096,79 @@ fn apply_layer_rule(
             features,
             spatial_rank,
             kernel_size,
+            strides,
             padding,
+            transpose,
         } => {
             check_min_rank("Conv", layer, input, input_shape.len(), spatial_rank + 1)?;
             let mut output_shape = input_shape.to_vec();
             let last = output_shape.len() - 1;
             output_shape[last] = features.clone();
+            let per_dim = |text: &String| {
+                if text.starts_with(['(', '[']) {
+                    parse_dim_sequence(text).filter(|dims| dims.len() == *spatial_rank)
+                } else {
+                    Some(vec![text.clone(); *spatial_rank])
+                }
+            };
+            let (Some(kernels), Some(strides)) = (per_dim(kernel_size), per_dim(strides)) else {
+                return Ok(None);
+            };
+            let strides: Option<Vec<i64>> =
+                strides.iter().map(|s| without_literal_mark(s).parse::<i64>().ok().filter(|s| *s > 0)).collect();
+            let Some(strides) = strides else {
+                return Ok(None);
+            };
+            let spatial = &mut output_shape[last - spatial_rank..last];
+            if *transpose {
+                let same = match string_text(padding).map(str::to_ascii_uppercase).as_deref() {
+                    Some("SAME") => true,
+                    Some("VALID") => false,
+                    _ => return Ok(None),
+                };
+                // SAME: H * s. VALID: H * s + max(k - s, 0).
+                for ((dim, kernel), stride) in spatial.iter_mut().zip(&kernels).zip(&strides) {
+                    let extra = match without_literal_mark(kernel).parse::<i64>() {
+                        _ if same => 0,
+                        Ok(kernel) => (kernel - stride).max(0),
+                        Err(_) => return Ok(None),
+                    };
+                    *dim = match without_literal_mark(dim).parse::<i64>() {
+                        Ok(size) => size
+                            .checked_mul(*stride)
+                            .and_then(|scaled| scaled.checked_add(extra))
+                            .map_or(UNKNOWN_DIM.to_string(), |size| literal_mark(dim, size)),
+                        Err(_) if *stride == 1 => apply_offset(dim, extra as isize),
+                        Err(_) => apply_offset(&mul_dim(dim, *stride as u64), extra as isize),
+                    };
+                }
+                return Ok(Some(output_shape));
+            }
             let wraps = string_text(padding).is_some_and(|text| {
                 ["CIRCULAR", "REFLECT", "CAUSAL"].contains(&text.to_ascii_uppercase().as_str())
             });
             let padding = if wraps { ConvPadding::KeepsSize } else { conv_padding(padding, "1") };
             match padding {
-                ConvPadding::KeepsSize => Ok(Some(output_shape)),
+                ConvPadding::KeepsSize => {
+                    // ceil(H / s) for every padding that keeps the size at stride 1.
+                    for (dim, stride) in spatial.iter_mut().zip(&strides) {
+                        if *stride == 1 {
+                            continue;
+                        }
+                        *dim = match without_literal_mark(dim).parse::<i64>() {
+                            Ok(size) => literal_mark(dim, (size + stride - 1) / stride),
+                            Err(_) => UNKNOWN_DIM.to_string(),
+                        };
+                    }
+                    Ok(Some(output_shape))
+                }
                 ConvPadding::Unknown => Ok(None),
                 ConvPadding::Amount(padding) => {
-                    let kernels = if kernel_size.starts_with(['(', '[']) {
-                        parse_dim_sequence(kernel_size)
-                    } else {
-                        Some(vec![kernel_size.clone(); *spatial_rank])
-                    };
-                    let Some(kernels) = kernels.filter(|k| k.len() == *spatial_rank) else {
-                        return Ok(None);
-                    };
                     if without_literal_mark(padding).parse::<i64>().is_err() {
                         return Ok(None);
                     }
-                    let spatial = &mut output_shape[last - spatial_rank..last];
-                    for (dim, kernel) in spatial.iter_mut().zip(&kernels) {
-                        *dim = conv_spatial_dim(dim, kernel, "1", padding);
+                    for ((dim, kernel), stride) in spatial.iter_mut().zip(&kernels).zip(&strides) {
+                        *dim = conv_spatial_dim(dim, kernel, &stride.to_string(), padding);
                         // flax gives an empty axis where torch fails.
                         if *dim == UNPROVEN_DIM {
                             *dim = "0".to_string();

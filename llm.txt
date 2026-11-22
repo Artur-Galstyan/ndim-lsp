@@ -1635,6 +1635,25 @@ Truth-driven gaps (2026-11-22, each shape checked by `oracle/check.py`):
   `jax.nn.tanh` keeps the shape.
 - Open: `jax.vmap(m)(x)` for a module passed as a parameter, and the gradient
   of a pytree (a module, a dict of params).
+- Flax call sites and layers. A specialization writes no hints back when an
+  argument without a shape is a parameter of the caller or of a scope around
+  it (`seed_params_from_call` gives `blind`, `unshaped_parameter`): a later
+  call of the caller can give that shape, so a module first used inside
+  another module or a closure gets the hints of the first call with shapes.
+  An argument that is no parameter (a params pytree) keeps the old rule.
+  `layer.apply(variables, x)` of a name that holds a built-in layer is
+  `layer(x)` (`apply_named_layer`); `mutable=`/`method=` give nothing.
+  flax `Conv` reads `strides` (int or one per spatial dim, literals only):
+  SAME, CIRCULAR, REFLECT, CAUSAL give ceil(H / s) (a symbolic H gives `?`),
+  VALID or an int p give floor((H + 2p - k) / s) + 1. `ConvTranspose` is
+  `FlaxConv` with `transpose`: SAME gives H * s, VALID H * s + max(k - s, 0);
+  any other padding gives nothing. `kernel_dilation`, `input_dilation`,
+  `feature_group_count`, `transpose_kernel` give nothing. flax attention
+  with `out_features` replaces the last dim (the `Dense` rule).
+  `nn.max_pool`/`avg_pool` read a literal `((lo, hi), ...)` padding:
+  floor((H + lo + hi - w) / s) + 1; a name gives nothing.
+- Open: a pair-tuple Conv padding `((1, 2), (0, 0))`, a `return a if c else
+  b`, and a padding name bound to nested tuples.
 
 Test rule from the same audit: an expected shape in a test must come from the
 real library, not from the belief of the author. Eight tests asserted a wrong

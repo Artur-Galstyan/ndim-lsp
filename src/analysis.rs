@@ -3659,6 +3659,16 @@ fn shape_of_call(node: Node, ctx: &mut ShapeCtx) -> Option<Vec<String>> {
             return apply_submodule_scope(&module, callee_idx, display, &args, call_byte, scope_idx, args_node.range(), ctx);
         }
 
+        // flax: `layer.apply(variables, x)` of a built-in layer is `layer(x)`.
+        if method_name == "apply"
+            && obj_node.kind() == "identifier"
+            && let Some(record) = ctx.local_layer(call_byte, ctx.text.get(obj_node.byte_range())?)
+        {
+            let args = held_module_args(args_node, true, scope_idx, ctx)?;
+            let target = ctx.text.get(obj_node.byte_range())?;
+            return apply_named_layer(record, target, &args, args_node, scope_idx, ctx);
+        }
+
         // Distinguish between:
         //   (a) Chained method call: x.reshape(3,4).sum(axis=1)
         //       where obj_node is itself a `call` node.
@@ -3763,33 +3773,7 @@ fn shape_of_call(node: Node, ctx: &mut ShapeCtx) -> Option<Vec<String>> {
 
     // 1. Layer check
     if let Some(record) = ctx.local_layer(call_byte, &target) {
-        let kind = ctx.layer_at(&record.kind, record.byte_position);
-        let Some(CallArgument::Positional { value: input }) = args.first().cloned() else {
-            return None;
-        };
-        // Use the LHS variable name if available, or a synthetic one.
-        // For now we don't have the LHS name here; the caller
-        // (propagate_calls) handles the binding.
-        let application = LayerApplication {
-            variable: String::new(), // filled by caller
-            layer: target.clone(),
-            input,
-            extra_inputs: extra_layer_inputs(&args, &kind),
-            kind,
-            range: args_node.range(),
-        };
-        let result = apply_layer_value(&application, &ctx.scope_shapes(scope_idx));
-        ctx.applications.push(application.clone());
-        match result {
-            Ok(Some(output)) => return Some(output),
-            Ok(None) => return None,
-            Err(message) => {
-                // We'll record the error with a variable name from the caller.
-                // For now use the target as placeholder — caller replaces it.
-                ctx.report_layer(ShapeError::mismatch(target.clone(), message, application.range));
-                return None;
-            }
-        }
+        return apply_named_layer(record, &target, &args, args_node, scope_idx, ctx);
     }
 
     // 2. vmap-target check
@@ -8618,6 +8602,40 @@ fn extra_layer_inputs(args: &[CallArgument], kind: &LayerKind) -> Vec<String> {
         .collect()
 }
 
+/// `layer(x)` for a name that holds the layer `record`.
+fn apply_named_layer(
+    record: &LayerAssignment,
+    target: &str,
+    args: &[CallArgument],
+    args_node: Node,
+    scope_idx: usize,
+    ctx: &mut ShapeCtx,
+) -> Option<Vec<String>> {
+    let kind = ctx.layer_at(&record.kind, record.byte_position);
+    let Some(CallArgument::Positional { value: input }) = args.first().cloned() else {
+        return None;
+    };
+    // The caller (propagate_calls) binds the result to the name of the LHS.
+    let application = LayerApplication {
+        variable: String::new(),
+        layer: target.to_string(),
+        input,
+        extra_inputs: extra_layer_inputs(args, &kind),
+        kind,
+        range: args_node.range(),
+    };
+    let result = apply_layer_value(&application, &ctx.scope_shapes(scope_idx));
+    ctx.applications.push(application.clone());
+    match result {
+        Ok(output) => output,
+        Err(message) => {
+            // The caller replaces the target with the name of the LHS.
+            ctx.report_layer(ShapeError::mismatch(target.to_string(), message, application.range));
+            None
+        }
+    }
+}
+
 fn shape_of_inline_layer(
     ctor_call: Node,
     outer_args_node: Node,
@@ -9320,6 +9338,10 @@ fn trace_specialized_return(body: Node, callee_idx: usize, ctx: &mut ShapeCtx) -
 /// The parameters that a call seeds with a tuple carry (`tuple_carries`), with
 /// the number of its items.
 type CarryParams = Vec<(String, usize)>;
+/// The seeded parameters of a call, and whether an argument is a parameter
+/// without a shape of the caller or of a scope around it: a later call of the
+/// caller can give it, so this call writes no hints back.
+type Seeded = (HashMap<String, Vec<String>>, CarryParams, bool);
 
 /// Lazily evaluate a same-file callee scope's body with `seeded_params`
 /// merged on top of its own jaxtyping annotations, in an ephemeral
@@ -9345,8 +9367,7 @@ type CarryParams = Vec<(String, usize)>;
 #[allow(clippy::too_many_arguments)]
 fn specialize_callee_call(
     callee_idx: usize,
-    seeded_params: HashMap<String, Vec<String>>,
-    carry_params: CarryParams,
+    (seeded_params, carry_params, blind): Seeded,
     defaults: Vec<(String, String)>,
     call_byte: usize,
     replace_annotations: bool,
@@ -9381,7 +9402,8 @@ fn specialize_callee_call(
 
     // A fully annotated callee already has its own hover shapes from the
     // whole-file pass; a call that replaces annotations must not overwrite them.
-    let is_first = !ctx.specialized_scopes.contains(&callee_idx)
+    let is_first = !blind
+        && !ctx.specialized_scopes.contains(&callee_idx)
         && !(replace_annotations && callee_all_params_annotated(callee_idx, ctx));
     let saved_shapes = std::mem::replace(&mut ctx.scopes[callee_idx].shapes, specialized_shapes);
     let saved_carries: Vec<_> = ctx
@@ -9488,11 +9510,12 @@ fn seed_params_from_call(
     args: &[CallArgument],
     caller_scope_idx: usize,
     ctx: &ShapeCtx,
-) -> (HashMap<String, Vec<String>>, CarryParams) {
+) -> Seeded {
     let mut seeded = HashMap::new();
     let mut carries = Vec::new();
+    let mut blind = false;
     let Some(function) = ctx.scope_function_nodes.get(callee_idx).copied().flatten() else {
-        return (seeded, carries);
+        return (seeded, carries, blind);
     };
     for (param, value) in bound_parameters(function, ctx.text, args) {
         if let Some(shape) = ctx.carry_element(value, caller_scope_idx) {
@@ -9501,9 +9524,27 @@ fn seed_params_from_call(
             carries.push((param, len.unwrap_or(0)));
         } else if let Some(shape) = ctx.resolve_shape(value, caller_scope_idx) {
             seeded.insert(param, shape);
+        } else if !blind {
+            blind = unshaped_parameter(value, caller_scope_idx, ctx);
         }
     }
-    (seeded, carries)
+    (seeded, carries, blind)
+}
+
+/// Whether `value` is a parameter of the scope `scope` or of a scope around it.
+fn unshaped_parameter(value: &str, mut scope: usize, ctx: &ShapeCtx) -> bool {
+    if !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return false;
+    }
+    loop {
+        if without_receiver(&ctx.scopes[scope].all_params).iter().any(|param| param == value) {
+            return true;
+        }
+        match ctx.links.enclosing(scope) {
+            Some(outer) if outer != scope => scope = outer,
+            _ => return false,
+        }
+    }
 }
 
 /// The parameter of `function` that each argument of a call binds, by the
@@ -9580,10 +9621,10 @@ fn apply_seeded_user_function(
     caller_scope_idx: usize,
     ctx: &mut ShapeCtx,
 ) -> Option<Vec<String>> {
-    let (seeded, carries) = seed_params_from_call(callee_idx, args, caller_scope_idx, ctx);
-    let dims = CalleeDims::new(callee_idx, &seeded, ctx)?;
+    let seeded = seed_params_from_call(callee_idx, args, caller_scope_idx, ctx);
+    let dims = CalleeDims::new(callee_idx, &seeded.0, ctx)?;
     let defaults = left_out_defaults(callee_idx, args, ctx);
-    let result = specialize_callee_call(callee_idx, seeded, carries, defaults, call_byte, false, ctx)?;
+    let result = specialize_callee_call(callee_idx, seeded, defaults, call_byte, false, ctx)?;
     Some(dims.apply(&result.single?))
 }
 
@@ -9596,10 +9637,10 @@ fn apply_seeded_user_tuple(
     caller_scope_idx: usize,
     ctx: &mut ShapeCtx,
 ) -> Option<Vec<Option<Vec<String>>>> {
-    let (seeded, carries) = seed_params_from_call(callee_idx, args, caller_scope_idx, ctx);
-    let dims = CalleeDims::new(callee_idx, &seeded, ctx)?;
+    let seeded = seed_params_from_call(callee_idx, args, caller_scope_idx, ctx);
+    let dims = CalleeDims::new(callee_idx, &seeded.0, ctx)?;
     let defaults = left_out_defaults(callee_idx, args, ctx);
-    let items = specialize_callee_call(callee_idx, seeded, carries, defaults, call_byte, false, ctx)?.tuple?;
+    let items = specialize_callee_call(callee_idx, seeded, defaults, call_byte, false, ctx)?.tuple?;
     Some(items.into_iter().map(|item| item.map(|shape| dims.apply(&shape))).collect())
 }
 
@@ -9745,7 +9786,7 @@ fn submodule_scope_result(
     if args.iter().any(|arg| matches!(arg, CallArgument::Positional { value } if value.starts_with('*'))) {
         return None;
     }
-    let (seeded, carries) = seed_params_from_call(callee_idx, args, caller_scope, ctx);
+    let (seeded, carries, blind) = seed_params_from_call(callee_idx, args, caller_scope, ctx);
 
     // An annotated parameter that this call does not bind would leave the
     // callee's own dim names in the body.
@@ -9788,7 +9829,7 @@ fn submodule_scope_result(
         None => {
             let defaults = left_out_defaults(callee_idx, args, ctx);
             ctx.instances.push(module.clone());
-            let ret = specialize_callee_call(callee_idx, seeded, carries, defaults, call_byte, true, ctx);
+            let ret = specialize_callee_call(callee_idx, (seeded, carries, blind), defaults, call_byte, true, ctx);
             ctx.instances.pop();
             let ret = ret?;
             let result = match ret.tuple {
@@ -9989,7 +10030,7 @@ fn scan_body_ys_shape(
     }
 
     let dims = CalleeDims::new(callee_idx, &seeded, ctx)?;
-    let result = specialize_callee_call(callee_idx, seeded, carries, Vec::new(), scan_call_byte, false, ctx)?;
+    let result = specialize_callee_call(callee_idx, (seeded, carries, false), Vec::new(), scan_call_byte, false, ctx)?;
     let mut elems = result.tuple?;
     if elems.len() != 2 {
         return None;

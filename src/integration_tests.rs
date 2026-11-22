@@ -7853,14 +7853,13 @@ mod flax_layer_tests {
     }
 
     #[test]
-    fn test_flax_conv_nondefault_stride_refused() {
-        // v1 models only stride-1/SAME; a strided flax Conv must not produce
-        // a (wrong) shape.
+    fn test_flax_conv_stride_with_same_padding() {
+        // flax SAME padding gives ceil(H / s).
         let code = "import flax.linen as nn\ndef f(x: Float[Array, \"32 32 3\"]):\n    h = nn.Conv(features=16, kernel_size=(3, 3), strides=(2, 2))(x)";
         let analysis = analyze(code);
 
         assert!(analysis.errors.is_empty());
-        assert_eq!(find_shape(&analysis, "h"), None);
+        assert_eq!(find_shape(&analysis, "h"), Some(&shape(&["16", "16", "16"])));
     }
 }
 
@@ -16124,7 +16123,7 @@ mod size_soundness_tests {
                 ("(2, 2), (2, 2), \"VALID\"", Some(["1", "3", "2", "2"])),
                 ("(9, 9), (2, 2)", Some(["1", "0", "0", "2"])),
                 ("(9, 9)", Some(["1", "0", "0", "2"])),
-                ("(2, 2), (2, 2), ((1, 1), (0, 0))", None),
+                ("(2, 2), (2, 2), ((1, 1), (0, 0))", Some(["1", "4", "2", "2"])),
                 ("(2, 2), (2, 2), padding=p", None),
                 ("(2, 2), (2, 2), \"CIRCULAR\"", None),
             ] {
@@ -16713,7 +16712,7 @@ def run(params, x: Float[Array, "b t 8"]):
         assert!(analysis.errors.is_empty(), "{:?}", analysis.errors);
         let found = |name: &str| analysis.scopes.iter().find_map(|scope| scope.shapes.get(name)).cloned();
         assert_eq!(found("a"), Some(shape(&["b", "t", "dim"])));
-        assert_eq!(found("w"), None);
+        assert_eq!(found("w"), Some(shape(&["b", "t", "32"])));
         assert_eq!(found("out"), Some(shape(&["b", "t", "dim"])));
         assert_eq!(found("pos"), Some(shape(&["1", "128", "dim"])));
         assert_eq!(found("h"), Some(shape(&["b", "t", "dim"])));
@@ -17964,6 +17963,151 @@ def scans(x0: Float[Array, "4"]):
             ("path", Some(&["10", "4"])),
             ("path2", Some(&["6", "4"])),
             ("path3", None),
+        ];
+        for (name, want) in wants {
+            assert_eq!(found(name), want.map(shape), "{name}");
+        }
+    }
+
+    #[test]
+    fn flax_call_sites_and_built_in_layers() {
+        let source = r#"import jax
+import jax.numpy as jnp
+import flax.linen as nn
+from jaxtyping import Array, Float, Int, PRNGKeyArray
+
+
+class Inner(nn.Module):
+    @nn.compact
+    def __call__(self, x):
+        inner_h = nn.Dense(8)(x)
+        return inner_h
+
+
+class Outer(nn.Module):
+    def setup(self):
+        self.inner = Inner()
+
+    def __call__(self, x):
+        outer_y = self.inner(x)
+        return outer_y
+
+
+class Head(nn.Module):
+    @nn.compact
+    def __call__(self, x):
+        head_h = nn.Dense(32)(x)
+        return head_h
+
+
+class Convs(nn.Module):
+    @nn.compact
+    def __call__(self, x):
+        c1 = nn.Conv(16, kernel_size=(3, 3), strides=(2, 2), padding="SAME")(x)
+        c2 = nn.Conv(16, (3, 3), strides=3)(x)
+        c3 = nn.Conv(16, (3, 3), strides=(2, 3), padding="VALID")(x)
+        c4 = nn.Conv(16, (5, 5), strides=(2, 2), padding=1)(x)
+        c5 = nn.Conv(16, (5, 5), strides=(2, 2), padding=((1, 2), (0, 0)))(x)
+        c6 = nn.Conv(16, (3, 3), strides=(2, 2), kernel_dilation=(2, 2))(x)
+        t1 = nn.ConvTranspose(16, (3, 3))(c1)
+        t2 = nn.ConvTranspose(16, (3, 3), strides=(2, 2), padding="VALID")(c1)
+        t3 = nn.ConvTranspose(16, (2, 2), strides=(3, 3), padding="VALID")(c1)
+        t4 = nn.ConvTranspose(16, (4, 4), strides=2)(c1)
+        t5 = nn.ConvTranspose(16, (4, 4), (2, 2), padding=1)(c1)
+        t6 = nn.ConvTranspose(16, (4, 4), (2, 2), padding="CIRCULAR")(c1)
+        return c1
+
+
+class Sym(nn.Module):
+    @nn.compact
+    def __call__(self, x):
+        s1 = nn.Conv(8, (3,), strides=2, padding="VALID")(x)
+        s2 = nn.ConvTranspose(8, (3,), strides=2)(x)
+        s3 = nn.ConvTranspose(8, (3,), strides=2, padding="VALID")(x)
+        return s1
+
+
+def fit(key: PRNGKeyArray, x: Float[Array, "batch 10"], im: Float[Array, "batch 28 28 1"], s: Float[Array, "batch n 4"]):
+    m = Outer()
+    out = m.apply(m.init(key, x), x)
+    model = Head()
+    params = model.init(key, x)
+
+    def loss_fn(p):
+        pred = model.apply(p, x)
+        return pred.mean()
+
+    head_out = model.apply(params, x)
+    cm = Convs()
+    conv_out = cm.apply(cm.init(key, im), im)
+    sm = Sym()
+    sym_out = sm.apply(sm.init(key, s), s)
+    return out, head_out, conv_out, sym_out
+
+
+def layers(key: PRNGKeyArray, x: Float[Array, "batch 784"], q: Float[Array, "batch seq 64"]):
+    dense = nn.Dense(64)
+    variables = dense.init(key, x)
+    proj = dense.apply(variables, x)
+    ln = nn.LayerNorm()
+    l1 = ln.apply(ln.init(key, q), q)
+    gn = nn.GroupNorm(num_groups=4)
+    l2 = gn.apply(gn.init(key, q), q)
+    ids = jnp.zeros((5, 7), dtype=jnp.int32)
+    emb = nn.Embed(1000, 32)
+    e = emb.apply(emb.init(key, ids), ids)
+    att = nn.MultiHeadDotProductAttention(num_heads=4, out_features=32)
+    a = att.apply(att.init(key, q), q)
+    vs = dense.init(key, x)
+    p2, st = dense.apply(variables, x, mutable=["batch_stats"])
+    return proj, l1, l2, e, a
+
+
+def pools(x: Float[Array, "batch 28 28 8"]):
+    q1 = nn.max_pool(x, (3, 3), strides=(2, 2), padding=((1, 1), (1, 1)))
+    q2 = nn.avg_pool(x, (3, 3), strides=(2, 2), padding=((0, 1), (2, 0)))
+    q3 = nn.max_pool(x, (3, 3), padding=[(1, 1), (1, 1)])
+    q4 = nn.max_pool(x, (30, 30), padding=[(1, 1), (1, 1)])
+    pad = ((1, 1), (1, 1))
+    q5 = nn.max_pool(x, (3, 3), padding=pad)
+    return q1
+"#;
+        let analysis = analyze(source);
+        assert!(analysis.errors.is_empty(), "{:?}", analysis.errors);
+        let found = |name: &str| analysis.scopes.iter().find_map(|scope| scope.shapes.get(name)).cloned();
+        let wants: &[(&str, Option<&[&str]>)] = &[
+            ("inner_h", Some(&["batch", "8"])),
+            ("outer_y", Some(&["batch", "8"])),
+            ("head_h", Some(&["batch", "32"])),
+            ("head_out", Some(&["batch", "32"])),
+            ("c1", Some(&["batch", "14", "14", "16"])),
+            ("c2", Some(&["batch", "10", "10", "16"])),
+            ("c3", Some(&["batch", "13", "9", "16"])),
+            ("c4", Some(&["batch", "13", "13", "16"])),
+            ("c5", None),
+            ("c6", None),
+            ("t1", Some(&["batch", "14", "14", "16"])),
+            ("t2", Some(&["batch", "29", "29", "16"])),
+            ("t3", Some(&["batch", "42", "42", "16"])),
+            ("t4", Some(&["batch", "28", "28", "16"])),
+            ("t5", None),
+            ("t6", None),
+            ("conv_out", Some(&["batch", "14", "14", "16"])),
+            ("s1", Some(&["batch", "(n-3)/2+1", "8"])),
+            ("s2", Some(&["batch", "n*2", "8"])),
+            ("s3", Some(&["batch", "n*2+1", "8"])),
+            ("proj", Some(&["batch", "64"])),
+            ("l1", Some(&["batch", "seq", "64"])),
+            ("l2", Some(&["batch", "seq", "64"])),
+            ("e", Some(&["5", "7", "32"])),
+            ("a", Some(&["batch", "seq", "32"])),
+            ("vs", None),
+            ("p2", None),
+            ("q1", Some(&["batch", "14", "14", "8"])),
+            ("q2", Some(&["batch", "14", "14", "8"])),
+            ("q3", Some(&["batch", "28", "28", "8"])),
+            ("q4", Some(&["batch", "1", "1", "8"])),
+            ("q5", None),
         ];
         for (name, want) in wants {
             assert_eq!(found(name), want.map(shape), "{name}");

@@ -959,14 +959,16 @@ pub enum LayerKind {
     Dense {
         features: String,
     },
-    /// flax.linen.Conv: channels-last, spatial dims follow `kernel_size` and
-    /// `padding` (default SAME), last dim becomes `features`. Non-default
-    /// strides are refused at classification time.
+    /// flax.linen.Conv and, with `transpose`, ConvTranspose: channels-last,
+    /// spatial dims follow `kernel_size`, `strides` (the text, default `1`),
+    /// and `padding` (default SAME), last dim becomes `features`.
     FlaxConv {
         features: String,
         spatial_rank: usize,
         kernel_size: String,
+        strides: String,
         padding: String,
+        transpose: bool,
     },
     /// Max/Avg pooling, channels-first like Conv: channels preserved, the
     /// trailing `spatial_rank` dims follow the conv output formula.
