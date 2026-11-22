@@ -13050,13 +13050,13 @@ mod module_container_tests {
 
     #[test]
     fn the_inlay_hint_of_a_chain_statement_shows_the_result() {
+        let hint = |a: &LayerShapeAnalysis| a.assignment_shapes.iter().find(|r| r.name == "x").map(|r| r.shape.clone());
+        // The line runs with [n, 16], then with [n, 4]: no one shape is true.
         let a = net("self.layers = nn.ModuleList([Block(8, 16), Block(16, 4)])", LOOP);
-        let hint = a
-            .assignment_shapes
-            .iter()
-            .find(|r| r.name == "x")
-            .map(|r| r.shape.clone());
-        assert_eq!(hint, Some(shape(&["n", "4"])));
+        assert_eq!(hint(&a), None);
+        known(&a, "y", &["n", "4"]);
+        let a = net("self.layers = nn.ModuleList([Block(8, 8), Block(8, 8)])", LOOP);
+        assert_eq!(hint(&a), Some(shape(&["n", "8"])));
     }
 }
 
@@ -17015,6 +17015,223 @@ class Net(nn.Module):
             let want: Option<Vec<String>> = want.map(|dims| dims.iter().map(|dim| dim.to_string()).collect());
             assert_eq!(found(name), want, "{name}");
         }
+    }
+
+    /// Submodules of torch and equinox (`oracle/check.py` runs this source):
+    /// a factory that returns one `nn.Sequential`, a field that an `if` of
+    /// constructor values writes again, a chain loop whose steps differ, two
+    /// modules bound in one tuple assignment, and `self(x)`.
+    #[test]
+    fn torch_submodule_forms() {
+        let source = r#"import jax
+import jax.numpy as jnp
+import equinox as eqx
+import torch
+import torch.nn as nn
+from jaxtyping import Array, Float
+from torch import Tensor
+
+
+def block(i: int, o: int) -> nn.Sequential:
+    return nn.Sequential(nn.Conv2d(i, o, 3, padding=1), nn.ReLU())
+
+
+def wide(i: int, o: int, k: int = 3):
+    return nn.Sequential(nn.Conv2d(i, o, k, padding=1), nn.ReLU())
+
+
+def two_steps(i: int, o: int):
+    layers = [nn.Conv2d(i, o, 3, padding=1)]
+    return nn.Sequential(*layers)
+
+
+def branch(i: int, o: int, deep: bool):
+    if deep:
+        return nn.Sequential(nn.Conv2d(i, o, 3, padding=1), nn.Conv2d(o, o, 3, padding=1))
+    return nn.Sequential(nn.Conv2d(i, o, 3, padding=1))
+
+
+class Blk(nn.Module):
+    def __init__(self, i: int = 8, o: int = 8, stride: int = 1):
+        super().__init__()
+        self.conv = nn.Conv2d(i, o, 3, padding=1)
+        self.shortcut = nn.Identity()
+        if stride != 1 or i != o:
+            self.shortcut = nn.Sequential(nn.Conv2d(i, o, 1), nn.BatchNorm2d(o))
+
+    def forward(self, x):
+        return self.conv(x) + self.shortcut(x)
+
+
+class Gated(nn.Module):
+    def __init__(self, i: int = 8, o: int = 8):
+        super().__init__()
+        self.proj = nn.Identity()
+        if torch.cuda.is_available() or i != o:
+            self.proj = nn.Conv2d(i, o, 1)
+
+    def forward(self, x):
+        return self.proj(x)
+
+
+class Early(nn.Module):
+    def __init__(self, i: int = 8, o: int = 8):
+        super().__init__()
+        self.proj = nn.Identity()
+        if i == o:
+            return
+        self.proj = nn.Conv2d(i, o, 1)
+
+    def forward(self, x):
+        return self.proj(x)
+
+
+class Plain(nn.Module):
+    def __init__(self, c: int = 8):
+        super().__init__()
+        self.conv = nn.Conv2d(c, c, 3, padding=1)
+
+    def forward(self, x):
+        return self.conv(x)
+
+
+class Grow(nn.Module):
+    def __init__(self, i: int = 8, o: int = 8):
+        super().__init__()
+        self.conv = nn.Conv2d(i, o, 3, padding=1)
+
+    def forward(self, x):
+        return self.conv(x)
+
+
+class Net(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.inc = block(3, 8)
+        self.wide = wide(3, 8)
+        self.two = two_steps(3, 8)
+        self.branch = branch(3, 8, True)
+        self.same = Blk(8, 8)
+        self.grow = Blk(8, 16)
+        self.down = Blk(8, 8, stride=2)
+        self.gated = Gated(8, 8)
+        self.steps = nn.ModuleList([Grow(8, 8), Grow(8, 16)])
+        self.equal = nn.ModuleList([Plain(8), Plain(8)])
+        self.lin = nn.Linear(8, 4)
+        self.pool = nn.AdaptiveAvgPool2d((1, 1))
+        self.mixed = nn.AdaptiveAvgPool2d((None, 2))
+        self.early = Early(8, 8)
+
+    def forward(self, img: Float[Tensor, "b 3 16 16"]):
+        f_inc = self.inc(img)
+        f_wide = self.wide(img)
+        f_two = self.two(img)
+        f_branch = self.branch(img)
+        f_same = self.same(f_inc)
+        f_grow = self.grow(f_inc)
+        f_down = self.down(f_inc)
+        f_gated = self.gated(f_inc)
+        h = f_inc
+        for step in self.steps:
+            h = step(h)
+        f_steps = h
+        e = f_inc
+        for layer in self.equal:
+            e = layer(e)
+        f_equal = e
+        f_pool = self.pool(f_grow)
+        f_half = self.mixed(f_grow)
+        f_early = self.early(f_inc)
+        return f_steps
+
+    def head(self, v: Float[Tensor, "b 8"]):
+        return self.lin(v)
+
+    def loss(self, img: Float[Tensor, "b 3 16 16"]):
+        f_self = self(img)
+        return f_self
+
+
+def local_modules(x: Float[Tensor, "b 8 4 4"], v: Float[Tensor, "b 8"]):
+    G, D = Plain(8), Grow(8, 16)
+    l_g = G(x)
+    l_d = D(x)
+    A, B = nn.Linear(8, 4), nn.Linear(8, 2)
+    l_a = A(v)
+    l_b = B(v)
+    P, Q = Grow(8, 16), Plain(8)
+    P, Q = Q, P
+    l_p = P(x)
+    return l_g
+
+
+class Enc(eqx.Module):
+    fc: eqx.nn.Linear
+
+    def __init__(self):
+        self.fc = eqx.nn.Linear(4, 3, key=jax.random.PRNGKey(0))
+
+    def __call__(self, x: Float[Array, "4"]) -> Float[Array, "3"]:
+        return self.fc(x)
+
+    def many(self, xs: Float[Array, "n 4"]):
+        e_vmap = jax.vmap(self)(xs)
+        e_one = self(xs[0])
+        return e_vmap
+
+
+class Base(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.lin = nn.Linear(8, 8)
+
+    def forward(self, x: Float[Tensor, "b 8"]):
+        return self.lin(x)
+
+    def twice(self, x: Float[Tensor, "b 8"]):
+        s_base = self(x)
+        return s_base
+
+
+class Child(Base):
+    def forward(self, x: Float[Tensor, "b 8"]):
+        return self.lin(x).sum(-1)
+"#;
+        let analysis = analyze(source);
+        assert!(analysis.errors.is_empty(), "{:?}", analysis.errors);
+        let found = |name: &str| analysis.scopes.iter().find_map(|scope| scope.shapes.get(name)).cloned();
+        let image = Some(vec!["b", "8", "16", "16"]);
+        for (name, want) in [
+            ("f_inc", image.clone()),
+            ("f_wide", image.clone()),
+            ("f_two", None),
+            ("f_branch", None),
+            ("f_same", image.clone()),
+            ("f_grow", Some(vec!["b", "16", "16", "16"])),
+            ("f_down", image.clone()),
+            ("f_gated", None),
+            ("f_steps", Some(vec!["b", "16", "16", "16"])),
+            ("f_equal", image.clone()),
+            ("f_pool", Some(vec!["b", "16", "1", "1"])),
+            ("f_half", None),
+            ("f_early", None),
+            ("f_self", Some(vec!["b", "16", "16", "16"])),
+            ("l_g", Some(vec!["b", "8", "4", "4"])),
+            ("l_d", Some(vec!["b", "16", "4", "4"])),
+            ("l_a", Some(vec!["b", "4"])),
+            ("l_b", Some(vec!["b", "2"])),
+            ("l_p", None),
+            ("e_vmap", Some(vec!["n", "3"])),
+            ("e_one", Some(vec!["3"])),
+            ("s_base", None),
+        ] {
+            let want: Option<Vec<String>> = want.map(|dims| dims.iter().map(|dim| dim.to_string()).collect());
+            assert_eq!(found(name), want, "{name}");
+        }
+        // The loop line runs with [b, 8, 16, 16], then with [b, 16, 16, 16].
+        let hints = |name: &str| analysis.assignment_shapes.iter().filter(|r| r.name == name).count();
+        assert_eq!(hints("h"), 1);
+        assert_eq!(hints("e"), 2);
     }
 
     /// Each expected shape here is the shape that the real library gives

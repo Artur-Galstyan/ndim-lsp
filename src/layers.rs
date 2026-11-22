@@ -211,9 +211,16 @@ fn classify_layer_text(call: &ResolvedCallSignature) -> Option<LayerKind> {
         "AdaptiveMaxPool1d" | "AdaptiveMaxPool2d" | "AdaptiveMaxPool3d" | "AdaptiveAvgPool1d"
         | "AdaptiveAvgPool2d" | "AdaptiveAvgPool3d" => {
             let spatial_rank = pool_spatial_rank(owner)?;
-            let output_size = call.bindings.get("output_size")?.clone();
+            let mut output_size = call.bindings.get("output_size")?.clone();
+            // `(1, 1)`: one integer for each spatial dim is that integer.
             if is_sequence(&output_size) {
-                return None;
+                let inner = output_size.get(1..output_size.len() - 1)?.trim().trim_end_matches(',');
+                let items: Vec<&str> = split_top_level(inner).into_iter().map(str::trim).collect();
+                let first = *items.first()?;
+                let one = items.len() == spatial_rank
+                    && first.parse::<u64>().is_ok()
+                    && items.iter().all(|item| *item == first);
+                output_size = one.then(|| first.to_string())?;
             }
             Some(LayerKind::AdaptivePool {
                 name: owner.to_string(),

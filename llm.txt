@@ -1512,6 +1512,14 @@ in each call. A rule that looks at each call argument or each call must first
 decide with something that is cheap: a set made one time for the file
 (`tuple_names`, `module_holders`), the parameters of the scope, or a shape
 that is already known. Only then may it read bindings.
+The speed gate depends on the load of the machine. When it fails, measure
+the last commit and the change back to back (`git stash`, run
+`cargo test --release bench_large_file -- --ignored --nocapture`, `git stash
+pop`, run it again) before you look for a cause.
+Known limit of `oracle/check.py`: a function that runs two times with
+different sizes for an `int` parameter gives two runtime shapes, and a
+symbolic tool shape such as `[t, t]` then counts as wrong. Read such an entry
+before you act on it.
 
 Truth-driven gaps (2026-11-22, each shape checked by `oracle/check.py`):
 - Tuple results. `pair = f(x)` for a function or module of this file whose
@@ -1577,6 +1585,31 @@ Truth-driven gaps (2026-11-22, each shape checked by `oracle/check.py`):
   whitespace (`""`, `" "`) is rank 0; `"..."`, `"*b"` are not.
 - Open: a call site that leaves out `cfg` does not give the field default
   (`callee_names` reads no dotted name), and `self.n = cfg.n` stays unproven.
+- Torch submodules. A chain loop (`for blk in self.blocks: h = blk(h)`)
+  whose steps give different shapes shows no hint on the line in the loop
+  (`apply_chain` returns whether every step gave one shape,
+  `ctx.varied_chain`); the name after the loop keeps the last shape.
+  `self.f = conv_block(i, o)` for a top-level function of this file whose
+  body is only `return nn.Sequential(<layers>)` is that sequence with the
+  argument text in place of the parameters (`factory_sequence`): every use
+  of the name must be a call, a left-out parameter needs an integer
+  default, and a layer dim that reads any other name gives nothing.
+  A field that `__init__` writes twice (`self.shortcut = nn.Identity()`,
+  then `if stride != 1 or i != o: self.shortcut = ...`) takes the write of
+  the instance whose body runs (`instance_field_value`, `ctx.instances`):
+  each name of the condition is an `__init__` parameter that the
+  constructor call gives an integer (`fold_condition`), the `if` has no
+  `else`, and the body has no `return`. A constructor argument that the
+  call gives but the file does not prove is no default (`callee_names`).
+  `G, D = A(), B()` binds each name as `G = A()` does (`tuple_bound_calls`:
+  equal counts, each value one call, no value reads a target), for modules
+  and layers. `self(x)` and `vmap(self)` run `__call__`, else `forward`,
+  with the guards of `method_callee` (`self_call_callee`): a subclass
+  override, a rebound `self`, or a call inside the method gives nothing.
+  `AdaptiveAvgPool2d((1, 1))` with one integer for each spatial dim is that
+  integer; `(None, 2)` and `(2, 4)` stay unknown.
+- Open: a factory or a module whose constructor argument is an expression
+  (`Down(base, base * 2)`), and a factory with a docstring or a loop.
 
 Test rule from the same audit: an expected shape in a test must come from the
 real library, not from the belief of the author. Eight tests asserted a wrong

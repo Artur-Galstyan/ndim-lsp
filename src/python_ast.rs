@@ -589,6 +589,34 @@ pub(crate) fn insert_target_names(target: Node, text: &str, out: &mut HashSet<St
     }
 }
 
+/// `a, b = A(), B()`: each name with its call, when the targets are distinct
+/// names, each value is a call, the counts are equal, and no value reads a
+/// target (`a, b = f(b), g(a)` reads the old values).
+pub(crate) fn tuple_bound_calls<'t>(left: Node<'t>, right: Node<'t>, text: &str) -> Option<Vec<(String, Node<'t>)>> {
+    if !matches!(left.kind(), "pattern_list" | "tuple_pattern") || !matches!(right.kind(), "expression_list" | "tuple") {
+        return None;
+    }
+    let items = |node: Node<'t>| -> Vec<Node<'t>> {
+        let mut cursor = node.walk();
+        node.named_children(&mut cursor).filter(|n| n.kind() != "comment").collect()
+    };
+    let (targets, values) = (items(left), items(right));
+    let names: Vec<String> = targets
+        .iter()
+        .map(|t| if t.kind() == "identifier" { node_text(*t, text).ok() } else { None })
+        .collect::<Option<_>>()?;
+    let distinct: HashSet<&String> = names.iter().collect();
+    let mut read = HashSet::new();
+    for value in &values {
+        insert_identifiers(*value, text, &mut read);
+    }
+    let fits = names.len() == values.len()
+        && distinct.len() == names.len()
+        && values.iter().all(|v| v.kind() == "call")
+        && !names.iter().any(|name| read.contains(name));
+    fits.then(|| names.into_iter().zip(values).collect())
+}
+
 /// The names the `global` statements under `node` mention. The text finds the
 /// keyword, and the tree confirms it, so the common file does not walk the tree.
 pub(crate) fn collect_global_names(node: Node, text: &str, out: &mut HashSet<String>) {
@@ -958,6 +986,9 @@ pub fn extract_calls(node: Node, text: &str) -> Result<Vec<CallInfo>, String> {
             ]
           )
         ) @assignment
+        (assignment
+          left: [(pattern_list) (tuple_pattern)]
+          right: [(expression_list) (tuple)]) @tuple
     "#;
 
     static QUERY: LazyLock<Query> = LazyLock::new(|| {
@@ -984,7 +1015,28 @@ pub fn extract_calls(node: Node, text: &str) -> Result<Vec<CallInfo>, String> {
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, node, text.as_bytes());
 
+    let mut tuples = false;
     while let Some(match_) = matches.next() {
+        // `a, b = A(), B()`: each name with its call.
+        if match_.pattern_index == 1 {
+            let assignment = match_.captures[0].node;
+            let (Some(left), Some(right)) = (assignment.child_by_field_name("left"), assignment.child_by_field_name("right"))
+            else {
+                continue;
+            };
+            for (variable, call) in tuple_bound_calls(left, right, text).unwrap_or_default() {
+                let (Some(function), Some(arguments)) =
+                    (call.child_by_field_name("function"), call.child_by_field_name("arguments"))
+                else {
+                    continue;
+                };
+                if matches!(function.kind(), "identifier" | "attribute") {
+                    tuples = true;
+                    result.push(CallInfo { variable, target: node_text(function, text)?, args_node_range: arguments.range() });
+                }
+            }
+            continue;
+        }
         let mut variable = String::new();
         let mut target = String::new();
         let mut args_node_range: Option<Range> = None;
@@ -1012,6 +1064,10 @@ pub fn extract_calls(node: Node, text: &str) -> Result<Vec<CallInfo>, String> {
             target,
             args_node_range,
         });
+    }
+
+    if tuples {
+        result.sort_by_key(|call| call.args_node_range.start_byte);
     }
 
     Ok(result)

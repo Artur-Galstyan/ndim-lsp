@@ -80,7 +80,7 @@ class McNet0(nn.Module):
         a = self.seq(x)  # expected-shape: a=[b0, s0, 16]
         h = x
         for layer in self.layers:
-            h = layer(h)  # expected-shape: h=[b0, s0, 16]
+            h = layer(h)  # expected-shape: h=?
         after = h  # expected-shape: after=[b0, s0, 16]
         r = x
         for layer in self.same:
@@ -91,7 +91,7 @@ class McNet0(nn.Module):
         m = self.same[k](x)  # expected-shape: m=[b0, s0, 32]
         mixed = x
         for layer in self.mixed:
-            mixed = layer(mixed)  # expected-shape: mixed=[b0, s0, 16]
+            mixed = layer(mixed)  # expected-shape: mixed=?
         gr = x
         for layer in self.grow:
             gr = layer(gr)  # expected-shape: gr=?
@@ -152,7 +152,7 @@ class ImpNet0(nn.Module):
         c = self.stack(x)  # expected-shape: c=[b0, s0, 32]
         y = x
         for layer in self.layers:
-            y = layer(y)  # expected-shape: y=[b0, s0, 16]
+            y = layer(y)  # expected-shape: y=?
         inline = ImpBlock(32, 16)(x)  # expected-shape: inline=[b0, s0, 16]
         via = stress_blocks.ImpBlock(32, 16)(x)  # expected-shape: via=[b0, s0, 16]
         bad = self.strict(a)  # expected-error: ImpStrict expects 32 as last dim, gets 64
@@ -241,7 +241,7 @@ class McNet1(nn.Module):
         a = self.seq(x)  # expected-shape: a=[b1, s1, 24]
         h = x
         for layer in self.layers:
-            h = layer(h)  # expected-shape: h=[b1, s1, 24]
+            h = layer(h)  # expected-shape: h=?
         after = h  # expected-shape: after=[b1, s1, 24]
         r = x
         for layer in self.same:
@@ -252,7 +252,7 @@ class McNet1(nn.Module):
         m = self.same[k](x)  # expected-shape: m=[b1, s1, 48]
         mixed = x
         for layer in self.mixed:
-            mixed = layer(mixed)  # expected-shape: mixed=[b1, s1, 24]
+            mixed = layer(mixed)  # expected-shape: mixed=?
         gr = x
         for layer in self.grow:
             gr = layer(gr)  # expected-shape: gr=?
@@ -313,7 +313,7 @@ class ImpNet1(nn.Module):
         c = self.stack(x)  # expected-shape: c=[b1, s1, 32]
         y = x
         for layer in self.layers:
-            y = layer(y)  # expected-shape: y=[b1, s1, 16]
+            y = layer(y)  # expected-shape: y=?
         inline = ImpBlock(32, 16)(x)  # expected-shape: inline=[b1, s1, 16]
         via = stress_blocks.ImpBlock(32, 16)(x)  # expected-shape: via=[b1, s1, 16]
         bad = self.strict(a)  # expected-error: ImpStrict expects 32 as last dim, gets 64
@@ -402,7 +402,7 @@ class McNet2(nn.Module):
         a = self.seq(x)  # expected-shape: a=[b2, s2, 32]
         h = x
         for layer in self.layers:
-            h = layer(h)  # expected-shape: h=[b2, s2, 32]
+            h = layer(h)  # expected-shape: h=?
         after = h  # expected-shape: after=[b2, s2, 32]
         r = x
         for layer in self.same:
@@ -413,7 +413,7 @@ class McNet2(nn.Module):
         m = self.same[k](x)  # expected-shape: m=[b2, s2, 64]
         mixed = x
         for layer in self.mixed:
-            mixed = layer(mixed)  # expected-shape: mixed=[b2, s2, 32]
+            mixed = layer(mixed)  # expected-shape: mixed=?
         gr = x
         for layer in self.grow:
             gr = layer(gr)  # expected-shape: gr=?
@@ -474,7 +474,7 @@ class ImpNet2(nn.Module):
         c = self.stack(x)  # expected-shape: c=[b2, s2, 32]
         y = x
         for layer in self.layers:
-            y = layer(y)  # expected-shape: y=[b2, s2, 16]
+            y = layer(y)  # expected-shape: y=?
         inline = ImpBlock(32, 16)(x)  # expected-shape: inline=[b2, s2, 16]
         via = stress_blocks.ImpBlock(32, 16)(x)  # expected-shape: via=[b2, s2, 16]
         bad = self.strict(a)  # expected-error: ImpStrict expects 32 as last dim, gets 64

@@ -25,7 +25,7 @@ use crate::layers::{
 use crate::python_ast::{
     ClassHierarchy, SelfAttrWrite, collect_global_names, dim_symbols, directly_in_class,
     extract_call_arguments, insert_identifiers, insert_target_names, only_wrapped,
-    add_int_field_aliases, self_attr_aliases_from_writes,
+    add_int_field_aliases, self_attr_aliases_from_writes, tuple_bound_calls,
 };
 use crate::resolution::{
     ResolutionCache, bind_call_arguments, resolve_call_target, resolve_imported_function_shape,
@@ -468,6 +468,11 @@ struct ShapeCtx<'a> {
     /// result holds only for this call.
     call_defaults: HashMap<(usize, String), String>,
     default_read: Cell<bool>,
+    /// A chain loop whose steps give different shapes ran: the line in the
+    /// loop shows no hint, and the name after the loop has the last shape.
+    varied_chain: bool,
+    /// The module instances whose method body runs now, innermost last.
+    instances: Vec<Submodule>,
     /// Names whose current binding is a homogeneous tuple carry (`init = (h,
     /// c)`, a scan carry, a seeded carry parameter): the one shape stands for
     /// every element. Any other name with a shape is an array only when
@@ -557,6 +562,8 @@ struct ShapeCtx<'a> {
     /// The names that can hold a module of this file (`name_module`): a line
     /// assigns them `Class(...`, or a parameter has the annotation `Class`.
     module_holders: std::cell::OnceCell<HashSet<String>>,
+    /// The fields that one class writes more than once (`instance_field_value`).
+    rewritten_fields: std::cell::OnceCell<HashSet<String>>,
     /// Names assigned an integer literal so far, to try them as constant dims.
     int_names: HashSet<String>,
     /// Per scope owner (a node id) and name: the integer the name stands for.
@@ -1196,6 +1203,166 @@ impl<'a> ShapeCtx<'a> {
         }
     }
 
+    /// The method that `self(...)` runs: `__call__`, else `forward`, of the
+    /// class of the method (as `module_callee`), with the guards of
+    /// `method_callee`. A `__call__` of a subclass runs before `forward`.
+    fn self_call_callee(&self, receiver: Node, call_byte: usize) -> Option<usize> {
+        let at = |m: &ClassMethod| (m.class_start, m.class_end);
+        let method = self.hierarchy.resolve(&self.submodules.callables, call_byte, at)?;
+        let name = self.scopes[method.scope].function_name.as_deref()?;
+        let callee = self.method_callee(receiver, false, name, call_byte)?;
+        let class = self.links.class_of[callee]?;
+        let family = self.hierarchy.family(class);
+        let other_call = self.submodules.callables.iter().any(|m| {
+            m.scope != callee
+                && self.scopes[m.scope].function_name.as_deref() == Some("__call__")
+                && family.contains(&at(m))
+        });
+        (callee == method.scope && !other_call).then_some(callee)
+    }
+
+    /// The value of the write of `self.<attr>` that the instance whose method
+    /// runs now keeps, when its `__init__` writes the field more than once:
+    /// `self.f = A()`, then `if <condition>: self.f = B()`. Each name of the
+    /// condition is a parameter that the constructor call gives an integer.
+    /// The result holds for this call only (`default_read`).
+    fn instance_field_value(&self, attr: &str, byte: usize) -> Option<Node<'a>> {
+        let instance = self.instances.last()?;
+        let rewritten = self.rewritten_fields.get_or_init(|| {
+            let mut seen = HashSet::new();
+            let mut twice = HashSet::new();
+            for write in self.attr_writes {
+                if !seen.insert((write.attr.as_str(), write.class)) {
+                    twice.insert(write.attr.clone());
+                }
+            }
+            twice
+        });
+        if !rewritten.contains(attr) {
+            return None;
+        }
+        let class = self.hierarchy.class_at(byte);
+        let writes: Vec<Node<'a>> = self
+            .attr_writes
+            .iter()
+            .filter(|write| write.attr == attr && write.class == class)
+            .map(|write| write.value)
+            .collect::<Option<_>>()?;
+        if writes.len() < 2 || !self.hierarchy.mro(instance.class).contains(&class) {
+            return None;
+        }
+        let family = self.hierarchy.family(class);
+        if self.attr_writes.iter().any(|w| w.attr == attr && w.class != class && family.contains(&w.class)) {
+            return None;
+        }
+        let init = self.hierarchy.resolve(&self.submodules.inits, instance.class.0, |m| (m.class_start, m.class_end))?;
+        if (init.class_start, init.class_end) != class || self.scopes[init.scope].all_params.first()? != "self" {
+            return None;
+        }
+        let body = self.scope_function_nodes[init.scope]?.child_by_field_name("body")?;
+        // A `return` can leave before a later write.
+        if self.text.get(body.byte_range())?.contains("return") {
+            return None;
+        }
+        let text = |node: Node| self.text.get(node.byte_range());
+        let statements = |block: Node<'a>| -> Vec<Node<'a>> {
+            let mut cursor = block.walk();
+            block.named_children(&mut cursor).filter(|n| n.kind() != "comment").collect()
+        };
+        // `self.<attr> = value` as one statement.
+        let write_of = |statement: Node<'a>| -> Option<Node<'a>> {
+            let assignment = statement.named_child(0).filter(|_| statement.kind() == "expression_statement")?;
+            let left = assignment.child_by_field_name("left").filter(|_| assignment.kind() == "assignment")?;
+            let plain = left.kind() == "attribute"
+                && left.child_by_field_name("object").and_then(text) == Some("self")
+                && left.child_by_field_name("attribute").and_then(text) == Some(attr);
+            plain.then(|| assignment.child_by_field_name("right")).flatten()
+        };
+        let names = self.callee_names(instance);
+        let (mut kept, mut seen) = (None, 0);
+        for statement in statements(body) {
+            let inside = writes.iter().filter(|value| statement.byte_range().contains(&value.start_byte())).count();
+            if inside == 0 {
+                continue;
+            }
+            seen += inside;
+            match statement.kind() {
+                "expression_statement" => kept = Some(write_of(statement)?),
+                "if_statement" if inside == 1 && statement.child_by_field_name("alternative").is_none() => {
+                    let value = statements(statement.child_by_field_name("consequence")?).into_iter().find_map(write_of)?;
+                    let params = &self.scopes[init.scope].all_params;
+                    if self.fold_condition(statement.child_by_field_name("condition")?, &names, params, body)? != 0 {
+                        kept = Some(value);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if seen != writes.len() {
+            return None;
+        }
+        self.default_read.set(true);
+        kept
+    }
+
+    /// The integer value of a condition of `__init__` (1 for true), with the
+    /// values of the constructor call for its names. `None` for any other
+    /// expression, and for a name that is no parameter or that the body binds.
+    fn fold_condition(
+        &self,
+        node: Node,
+        names: &dyn Fn(&str) -> Option<Option<String>>,
+        params: &[String],
+        body: Node,
+    ) -> Option<i64> {
+        let text = |node: Node| self.text.get(node.byte_range());
+        let fold = |node: Node| self.fold_condition(node, names, params, body);
+        let children: Vec<Node> = (0..node.child_count()).filter_map(|i| node.child(i as u32)).collect();
+        match node.kind() {
+            "integer" => text(node)?.parse().ok(),
+            "true" => Some(1),
+            "false" => Some(0),
+            "identifier" => {
+                let name = text(node)?;
+                let (mut values, mut bound) = (Vec::new(), false);
+                if !params.iter().any(|param| param == name)
+                    || !collect_name_values(body, name, self.text, &mut values, &mut bound)
+                    || bound
+                {
+                    return None;
+                }
+                names(name)??.parse().ok()
+            }
+            "parenthesized_expression" => fold(node.named_child(0)?),
+            "not_operator" => Some((fold(node.child_by_field_name("argument")?)? == 0) as i64),
+            "boolean_operator" => {
+                let (left, right) = (fold(node.child_by_field_name("left")?)?, fold(node.child_by_field_name("right")?)?);
+                match text(node.child_by_field_name("operator")?)? {
+                    "and" => Some(if left == 0 { left } else { right }),
+                    "or" => Some(if left != 0 { left } else { right }),
+                    _ => None,
+                }
+            }
+            "comparison_operator" => {
+                let [left, operator, right] = children[..] else {
+                    return None;
+                };
+                let (left, right) = (fold(left)?, fold(right)?);
+                let holds = match text(operator)? {
+                    "==" => left == right,
+                    "!=" => left != right,
+                    "<" => left < right,
+                    ">" => left > right,
+                    "<=" => left <= right,
+                    ">=" => left >= right,
+                    _ => return None,
+                };
+                Some(holds as i64)
+            }
+            _ => None,
+        }
+    }
+
     /// Whether no scope from `at` up to the method rebinds `word`, the `self`
     /// or `cls` of the method. `super` must have no binding at all.
     fn receiver_holds(&self, at: Node, word: &str) -> bool {
@@ -1276,6 +1443,8 @@ impl<'a> ShapeCtx<'a> {
         // which an undefined base can change.
         let mut positional = init.is_some() || self.hierarchy.mro_is_closed(module.class);
         let mut given: HashMap<String, String> = HashMap::new();
+        // A value that the call gives but the file does not prove is no default.
+        let mut passed: HashSet<String> = HashSet::new();
         let mut position = 0;
         for arg in &module.ctor_args {
             let (name, value) = match arg {
@@ -1292,6 +1461,7 @@ impl<'a> ShapeCtx<'a> {
                 }
                 CallArgument::Keyword { name, value } => (name.as_str(), value),
             };
+            passed.insert(name.to_string());
             let value = normalize_dim(value, self.aliases, self.hierarchy, module.byte);
             if let Some(value) = self.argument_value(&value, module.byte)
                 && !value.is_empty()
@@ -1327,6 +1497,7 @@ impl<'a> ShapeCtx<'a> {
                 if let (Some(name), Some(value)) = (name, value)
                     && value.parse::<u64>().is_ok()
                     && params.iter().any(|param| param == name)
+                    && !passed.contains(name)
                 {
                     given.entry(name.to_string()).or_insert(value);
                 }
@@ -2300,8 +2471,17 @@ fn collect_name_values_until<'t>(
                     if targets.contains(name) {
                         let plain = left.kind() == "identifier" && child.kind() != "for_statement";
                         let value = child.child_by_field_name("right");
+                        // `a, b = A(), B()` binds each name as `a = A()` does.
+                        let item = value
+                            .filter(|_| child.kind() == "assignment")
+                            .and_then(|right| tuple_bound_calls(left, right, text))
+                            .and_then(|pairs| pairs.into_iter().find(|(target, _)| target == name));
+                        let value = match item {
+                            Some((_, call)) => Some(call),
+                            None => value.filter(|_| plain),
+                        };
                         match value {
-                            Some(value) if plain => {
+                            Some(value) => {
                                 values.push(value);
                                 *bound = true;
                             }
@@ -3309,6 +3489,16 @@ fn shape_of_call(node: Node, ctx: &mut ShapeCtx) -> Option<Vec<String>> {
     {
         return result;
     }
+    if func_node.kind() == "identifier"
+        && ctx.text.get(func_node.byte_range()) == Some("self")
+        && let Some(callee_idx) = ctx.self_call_callee(func_node, call_byte)
+    {
+        let raw_args = extract_call_arguments(args_node, ctx.text).ok()?;
+        let args = resolve_call_args(raw_args, args_node, scope_idx, ctx)?;
+        let name = ctx.scopes[callee_idx].function_name.clone()?;
+        let call = UserCall { name: &name, display: "self".to_string(), args: &args, args_node, call_byte };
+        return apply_user_function(callee_idx, call, scope_idx, ctx).flatten();
+    }
     if func_node.kind() == "subscript"
         && let Some(result) = shape_of_indexed_module_call(node, func_node, args_node, scope_idx, ctx)
     {
@@ -3364,6 +3554,13 @@ fn shape_of_call(node: Node, ctx: &mut ShapeCtx) -> Option<Vec<String>> {
             .utf8_text(ctx.text.as_bytes())
             .ok()?
             .to_string();
+
+        if obj_node.kind() == "identifier"
+            && ctx.text.get(obj_node.byte_range()) == Some("self")
+            && let Some(value) = ctx.instance_field_value(&method_name, attr_node.start_byte())
+        {
+            return apply_instance_field(value, &method_name, args_node, call_byte, scope_idx, ctx);
+        }
 
         // Direct self-attribute layer call: `self.conv1(x)` / `self.fc(h)`,
         // the dominant equinox/torch forward-method style. `self.<attr>`
@@ -5194,16 +5391,24 @@ fn name_module(at: Node, name: &str, ctx: &ShapeCtx) -> Option<Submodule> {
     // decides first which names can hold a module at all.
     let holders = ctx.module_holders.get_or_init(|| {
         let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let is_class = |value: &str| {
+            let class = value.trim_start().split(|c: char| !is_word(c)).next().unwrap_or("");
+            ctx.hierarchy.class_named(class).is_some()
+        };
+        // `G, D = Generator(), Discriminator()` holds a module in each name.
         let mut holders: HashSet<String> = ctx
             .text
             .lines()
             .filter_map(|line| {
                 let (target, value) = line.split_once('=')?;
-                let target = target.split(':').next()?.trim();
-                let class = value.trim_start().split(|c: char| !is_word(c)).next()?;
-                (!target.is_empty() && target.chars().all(is_word) && ctx.hierarchy.class_named(class).is_some())
-                    .then(|| target.to_string())
+                let target = target.split(':').next()?;
+                let tuple = target.contains(',') && value.split(',').any(is_class);
+                (tuple || is_class(value)).then_some(target.split(','))
             })
+            .flatten()
+            .map(str::trim)
+            .filter(|target| !target.is_empty() && target.chars().all(is_word))
+            .map(str::to_string)
             .collect();
         for (scope, function) in ctx.scope_function_nodes.iter().enumerate() {
             let Some(function) = function else { continue };
@@ -5344,6 +5549,44 @@ fn held_module_args(args_node: Node, flax_apply: bool, scope_idx: usize, ctx: &m
         args.remove(0);
     }
     Some(args)
+}
+
+/// `self.<attr>(...)` for the write `value` that `instance_field_value` picks:
+/// a layer, a module of this file, or a sequence.
+fn apply_instance_field(
+    value: Node,
+    attr: &str,
+    args_node: Node,
+    call_byte: usize,
+    scope_idx: usize,
+    ctx: &mut ShapeCtx,
+) -> Option<Vec<String>> {
+    let raw_args = extract_call_arguments(args_node, ctx.text).ok()?;
+    let args = resolve_call_args(raw_args, args_node, scope_idx, ctx)?;
+    let display = format!("self.{attr}");
+    let range = args_node.range();
+    let imports = ctx.imports.at(value.start_byte());
+    if let Some(kind) = classify_inline_constructor(value, ctx.text, imports) {
+        let CallArgument::Positional { value: input } = args.first()?.clone() else {
+            return None;
+        };
+        let kind = ctx.layer_at(&kind, value.start_byte());
+        let application = LayerApplication {
+            variable: String::new(),
+            layer: display,
+            input,
+            extra_inputs: extra_layer_inputs(&args, &kind),
+            kind,
+            range,
+        };
+        let result = apply_layer_value(&application, &ctx.scope_shapes(scope_idx));
+        return ctx.check(result, "", range).flatten();
+    }
+    match field_of(value, ctx.text, imports, ctx.hierarchy)? {
+        Field::One(module @ Module::Local(_)) => apply_module(&module, &display, &args, call_byte, scope_idx, range, ctx),
+        Field::Many(sequence) => apply_sequence_call(&sequence, &display, &args, call_byte, scope_idx, range, ctx),
+        Field::One(Module::Imported(_)) => None,
+    }
 }
 
 /// `model(x)` for a name that holds a module of this file (`name_module`).
@@ -5690,6 +5933,8 @@ fn with_propagation<T>(
         scalar_dims: HashMap::new(),
         call_defaults: HashMap::new(),
         default_read: Cell::new(false),
+        varied_chain: false,
+        instances: Vec::new(),
         tuple_carries: HashMap::new(),
         name_values: RefCell::new(HashMap::new()),
         scope_function_nodes: &scope_function_nodes,
@@ -5714,6 +5959,7 @@ fn with_propagation<T>(
         annotation_symbols: Default::default(),
         tuple_names: Default::default(),
         module_holders: Default::default(),
+        rewritten_fields: Default::default(),
         int_names: HashSet::new(),
         int_consts: Default::default(),
         call_time: Vec::new(),
@@ -5975,6 +6221,7 @@ fn process_assignment_item_inner(
     let carry = is_tuple_value(rhs_node, scope_idx, ctx);
     // `n = x.shape[0]`: an integer that stands for one dim of `x`.
     let index_dim = shape_index_dim(rhs_node, scope_idx, ctx);
+    ctx.varied_chain = false;
     let result = if carry {
         carry_shape(rhs_node, scope_idx, ctx)
     } else if index_dim.is_some() {
@@ -5991,7 +6238,8 @@ fn process_assignment_item_inner(
 
     if let Some(shape) = result {
         // A tuple carry shows no hint: its shape is that of each element.
-        let line = display_line.filter(|_| !carry);
+        let varied = std::mem::take(&mut ctx.varied_chain);
+        let line = display_line.filter(|_| !carry && !varied);
         ctx.record_binding(scope_idx, &lhs_name, shape, line, rhs_node.start_byte());
         if let Some(dim) = index_dim.filter(|_| ctx.scopes[scope_idx].shapes.contains_key(&lhs_name)) {
             ctx.scalar_dims.insert((scope_idx, lhs_name.clone()), dim);
@@ -7103,6 +7351,7 @@ fn user_callee(call: Node, ctx: &ShapeCtx) -> Option<UserCallee> {
         Some(UserCallee::Module { module, callee, flax_apply: false })
     };
     match func.kind() {
+        "identifier" if target == "self" => ctx.self_call_callee(func, byte).map(UserCallee::Function),
         // `is_loop_module` reads the bindings of the scope, so it comes last.
         "identifier" if !bound_in_expression(args_node, target, ctx.text) => {
             let found = match find_callee_scope(target, byte, ctx.links, ctx.scopes) {
@@ -7754,6 +8003,30 @@ fn shape_of_inline_vmap(
         return apply_vmapped_submodule(&module, &callable, &outer_args, &axes, scope_idx, outer_args_node, ctx);
     }
 
+    // `vmap(self)`: the method that `self(...)` runs, and `vmap(self.m)`.
+    let byte = inner_call.start_byte();
+    let callee_idx = match callable.strip_prefix("self.") {
+        _ if callable == "self" => ctx.self_call_callee(callable_node, byte),
+        Some(method) if method != "__init__" && callable_node.kind() == "attribute" => {
+            ctx.method_callee(callable_node.child_by_field_name("object")?, false, method, byte)
+        }
+        _ => None,
+    };
+    if let Some(callee_idx) = callee_idx {
+        let name = ctx.scopes[callee_idx].function_name.clone()?;
+        let outer_args = resolve_call_args(outer_args, outer_args_node, scope_idx, ctx)?;
+        return vmapped_call(&outer_args, &axes, scope_idx, outer_args_node, ctx, |peeled, ctx| {
+            let call = UserCall {
+                name: &name,
+                display: "self".to_string(),
+                args: peeled,
+                args_node: outer_args_node,
+                call_byte: outer_args_node.start_byte(),
+            };
+            apply_user_function(callee_idx, call, scope_idx, ctx).flatten()
+        });
+    }
+
     // Case B: the callable is a bare identifier — a user function in this file.
     if !callable.contains('.') {
         if bound_in_expression(inner_call, &callable, ctx.text) {
@@ -7856,6 +8129,21 @@ fn apply_vmapped_submodule(
     args_node: Node,
     ctx: &mut ShapeCtx,
 ) -> Option<Vec<String>> {
+    vmapped_call(args, axes, scope_idx, args_node, ctx, |peeled, ctx| {
+        apply_submodule_call(module, display, peeled, args_node.start_byte(), scope_idx, args_node.range(), ctx)
+    })
+}
+
+/// A vmapped call: `call` runs on the arguments of one example, then the
+/// batch dims are put back.
+fn vmapped_call(
+    args: &[CallArgument],
+    axes: &[(InAxes, isize)],
+    scope_idx: usize,
+    args_node: Node,
+    ctx: &mut ShapeCtx,
+    call: impl FnOnce(&[CallArgument], &mut ShapeCtx) -> Option<Vec<String>>,
+) -> Option<Vec<String>> {
     let mut shapes = Vec::with_capacity(args.len());
     for arg in args {
         let CallArgument::Positional { value } = arg else {
@@ -7898,7 +8186,7 @@ fn apply_vmapped_submodule(
             }
         })
         .collect();
-    let mut output = apply_submodule_call(module, display, &peeled_args, byte, scope_idx, args_node.range(), ctx)?;
+    let mut output = call(&peeled_args, ctx)?;
     for (&(_, out_axes), dim) in axes.iter().zip(batch_dims).rev() {
         output = prepend_batch_dim(output, out_axes, dim);
     }
@@ -9223,7 +9511,10 @@ fn submodule_scope_result(
         // The body runs in the dims of the caller.
         None => {
             let defaults = left_out_defaults(callee_idx, args, ctx);
-            let ret = specialize_callee_call(callee_idx, seeded, carries, defaults, call_byte, true, ctx)?;
+            ctx.instances.push(module.clone());
+            let ret = specialize_callee_call(callee_idx, seeded, carries, defaults, call_byte, true, ctx);
+            ctx.instances.pop();
+            let ret = ret?;
             let result = match ret.tuple {
                 Some(items) => Returned::Items(items),
                 None => Returned::One(ret.single?),

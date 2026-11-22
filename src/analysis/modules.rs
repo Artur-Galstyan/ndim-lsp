@@ -31,7 +31,7 @@ use super::{
     extra_layer_inputs, insert_identifiers, normalize_dim, resolve_call_args,
 };
 use crate::imports::is_imported;
-use crate::layers::classify_inline_constructor;
+use crate::layers::{classify_inline_constructor, map_layer_dims};
 use crate::python_ast::{ClassHierarchy, dim_symbols, dynamic_attribute, extract_call_arguments};
 use crate::resolution::{
     ModuleProbe, resolve_call_target, resolve_implementation, search_roots_fingerprint,
@@ -275,6 +275,9 @@ fn sequence_of(
             let func = value.child_by_field_name("function")?;
             let callee = func.utf8_text(text.as_bytes()).ok()?;
             if !callee.ends_with("ModuleList") && !callee.ends_with("Sequential") {
+                if func.kind() == "identifier" && hierarchy.class_named(callee).is_none() {
+                    return factory_sequence(value, callee, text, import_map, hierarchy);
+                }
                 return None;
             }
             let target = resolve_call_target(callee, import_map);
@@ -326,6 +329,127 @@ fn sequence_of(
         }
         _ => None,
     }
+}
+
+/// `conv_block(i, o)` for a function of this file whose body is only
+/// `return nn.Sequential(<layers>)`: that sequence, with the text of the
+/// arguments in place of the parameters. A dim of a layer may read only
+/// parameters, and it is read where the call stands.
+fn factory_sequence(
+    call: Node,
+    name: &str,
+    text: &str,
+    import_map: &HashMap<String, ImportPath>,
+    hierarchy: &ClassHierarchy,
+) -> Option<Sequence> {
+    if is_imported(import_map, name) {
+        return None;
+    }
+    let mut root = call;
+    while let Some(parent) = root.parent() {
+        root = parent;
+    }
+    let text_of = |node: Node| text.get(node.byte_range());
+    fn named(node: Node) -> Vec<Node> {
+        let mut cursor = node.walk();
+        node.named_children(&mut cursor).filter(|n| n.kind() != "comment").collect()
+    }
+    let function = named(root).into_iter().find(|n| {
+        n.kind() == "function_definition" && n.child_by_field_name("name").and_then(text_of) == Some(name)
+    })?;
+    let [statement] = named(function.child_by_field_name("body")?)[..] else {
+        return None;
+    };
+    let returned = statement.named_child(0).filter(|_| statement.kind() == "return_statement")?;
+    let callee = returned.child_by_field_name("function").filter(|_| returned.kind() == "call").and_then(text_of)?;
+    if !callee.ends_with("Sequential") {
+        return None;
+    }
+    // The name means the function everywhere: each other use is a call of it.
+    let mut uses = vec![root];
+    while let Some(node) = uses.pop() {
+        if node.kind() == "identifier" && text_of(node) == Some(name) {
+            let parent = node.parent()?;
+            let field = |kind: &str, name: &str| parent.kind() == kind && parent.child_by_field_name(name) == Some(node);
+            let called = field("call", "function");
+            // `self.block` and `f(block=...)` do not read the name.
+            let other = field("attribute", "attribute") || field("keyword_argument", "name");
+            let defined = parent.id() == function.id();
+            if !called && !defined && !other {
+                return None;
+            }
+        }
+        uses.extend(named(node));
+    }
+    let mut params: Vec<(&str, Option<&str>)> = Vec::new();
+    for param in named(function.child_by_field_name("parameters")?) {
+        let (name, default) = match param.kind() {
+            "identifier" => (text_of(param)?, None),
+            "typed_parameter" => (text_of(param.named_child(0).filter(|n| n.kind() == "identifier")?)?, None),
+            "default_parameter" | "typed_default_parameter" => {
+                (text_of(param.child_by_field_name("name")?)?, param.child_by_field_name("value").and_then(text_of))
+            }
+            _ => return None,
+        };
+        params.push((name, default));
+    }
+    let args = extract_call_arguments(call.child_by_field_name("arguments")?, text).ok()?;
+    let mut given: HashMap<&str, String> = HashMap::new();
+    for (position, arg) in args.iter().enumerate() {
+        let (param, value) = match arg {
+            CallArgument::Positional { value } if !value.starts_with('*') => (params.get(position)?.0, value),
+            CallArgument::Keyword { name, value } => (params.iter().find(|p| p.0 == name)?.0, value),
+            CallArgument::Positional { .. } => return None,
+        };
+        if given.insert(param, value.clone()).is_some() {
+            return None;
+        }
+    }
+    for (param, default) in &params {
+        if !given.contains_key(param) {
+            given.insert(param, default.filter(|d| d.parse::<i64>().is_ok())?.to_string());
+        }
+    }
+    let failed = Cell::new(false);
+    let quoted = |dim: &str| dim.len() >= 2 && matches!(dim.as_bytes()[0], b'"' | b'\'') && dim.ends_with(dim.as_bytes()[0] as char);
+    let substitute = |dim: &str| -> String {
+        if quoted(dim) {
+            return dim.to_string();
+        }
+        let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+        let mut out = String::with_capacity(dim.len());
+        let mut rest = dim;
+        while let Some(c) = rest.chars().next() {
+            if !is_word(c) {
+                out.push(c);
+                rest = &rest[c.len_utf8()..];
+                continue;
+            }
+            let end = rest.find(|c: char| !is_word(c)).unwrap_or(rest.len());
+            let word = &rest[..end];
+            rest = &rest[end..];
+            match given.get(word) {
+                _ if word.starts_with(|c: char| c.is_ascii_digit()) || matches!(word, "True" | "False" | "None") => {
+                    out.push_str(word)
+                }
+                Some(value) if value.chars().all(is_word) || quoted(value) => out.push_str(value),
+                Some(value) => out.push_str(&format!("({value})")),
+                None => failed.set(true),
+            }
+        }
+        out
+    };
+    let byte = call.start_byte();
+    let layer = |held: &Held| match held {
+        Held::Layer(kind, _) => Some(Held::Layer(map_layer_dims(kind.clone(), &substitute), byte)),
+        Held::Module(_) => None,
+    };
+    let sequence = sequence_of(returned, text, import_map, hierarchy)?;
+    let items = match &sequence.items {
+        Items::List(items) => Items::List(items.iter().map(layer).collect::<Option<_>>()?),
+        Items::Repeat { item, count } => Items::Repeat { item: Box::new(layer(item)?), count: *count },
+    };
+    (!failed.get()).then_some(Sequence { items, callable: sequence.callable })
 }
 
 /// The elements a list, tuple, or comprehension builds.
@@ -984,10 +1108,11 @@ pub(super) fn apply_sequence_call(
     let [CallArgument::Positional { value: input }] = inputs.as_slice() else {
         return None;
     };
-    apply_chain(sequence, display, input, call_byte, scope, range, ctx)
+    apply_chain(sequence, display, input, call_byte, scope, range, ctx).map(|(shape, _)| shape)
 }
 
-/// Apply each element to the output of the one before.
+/// Apply each element to the output of the one before. The flag says whether
+/// every element gave the same shape.
 fn apply_chain(
     sequence: &Sequence,
     display: &str,
@@ -996,7 +1121,7 @@ fn apply_chain(
     scope: usize,
     range: Range,
     ctx: &mut ShapeCtx,
-) -> Option<Vec<String>> {
+) -> Option<(Vec<String>, bool)> {
     let start = ctx.resolve_shape(input, scope)?;
     let step = |held: &Held, label: String, name: &str, ctx: &mut ShapeCtx| {
         let args = [CallArgument::Positional {
@@ -1006,26 +1131,30 @@ fn apply_chain(
     };
     match &sequence.items {
         Items::List(items) => {
-            let (mut shape, mut name) = (start, input.to_string());
+            let (mut shape, mut name, mut first) = (start, input.to_string(), None);
+            let mut uniform = true;
             for (i, held) in items.iter().enumerate() {
                 let label = format!("{display}[{i}]");
                 shape = step(held, label.clone(), &name, ctx)?;
+                let first = first.get_or_insert_with(|| shape.clone());
+                uniform &= shapes_canonically_equal(first, &shape);
                 name =
                     ctx.bind_synthetic(shape.clone(), scope, call_byte, &format!("{label}(...)"));
             }
-            Some(shape)
+            Some((shape, uniform))
         }
         // The count may be 0 or large: the shape must be the same for every
         // count, so one application must give back the input.
         Items::Repeat { item, count: None } => {
             let out = quietly(ctx, |ctx| step(item, format!("{display}[0]"), input, ctx))?;
-            shapes_canonically_equal(&out, &start).then_some(start)
+            shapes_canonically_equal(&out, &start).then_some((start, true))
         }
         Items::Repeat {
             item,
             count: Some(count),
         } => {
             let (mut shape, mut name) = (start, input.to_string());
+            let mut steps = 0;
             for i in 0..*count {
                 let label = format!("{display}[{i}]");
                 let out = step(item, label.clone(), &name, ctx)?;
@@ -1035,8 +1164,10 @@ fn apply_chain(
                 }
                 name = ctx.bind_synthetic(out.clone(), scope, call_byte, &format!("{label}(...)"));
                 shape = out;
+                steps += 1;
             }
-            Some(shape)
+            // After the first step that keeps the shape, each step gives it.
+            Some((shape, steps <= 1))
         }
     }
 }
@@ -1063,9 +1194,10 @@ pub(super) fn shape_of_loop_module_call(
     if let Some((_, variable)) = chain_statement(for_node, ctx.text)
         && ctx.chain_loop(for_node)
     {
-        return Some(apply_chain(
-            &sequence, &display, variable, call_byte, scope, range, ctx,
-        ));
+        let chain = apply_chain(&sequence, &display, variable, call_byte, scope, range, ctx);
+        let (shape, uniform) = chain.unzip();
+        ctx.varied_chain = uniform == Some(false);
+        return Some(shape);
     }
     // Any other use sees the element of one iteration. Elements that are
     // not all the same call tell apart only by the iteration.
