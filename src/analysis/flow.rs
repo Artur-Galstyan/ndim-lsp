@@ -576,7 +576,7 @@ fn written_names(lhs: &Lhs) -> Vec<&str> {
 #[derive(Clone, PartialEq, Debug)]
 struct Binding {
     shape: Option<Vec<String>>,
-    carry: bool,
+    carry: Option<usize>,
     dim: Option<String>,
 }
 
@@ -592,7 +592,7 @@ impl Binding {
     fn unknown() -> Self {
         Binding {
             shape: None,
-            carry: false,
+            carry: None,
             dim: None,
         }
     }
@@ -603,7 +603,7 @@ impl ShapeCtx<'_> {
         let key = (scope, name.to_string());
         Binding {
             shape: self.scopes[scope].shapes.get(name).cloned(),
-            carry: self.tuple_carries.contains(&key),
+            carry: self.tuple_carries.get(&key).copied(),
             dim: self.scalar_dims.get(&key).cloned(),
         }
     }
@@ -620,8 +620,8 @@ impl ShapeCtx<'_> {
                 self.scopes[scope].shapes.remove(name);
             }
         }
-        if binding.carry {
-            self.tuple_carries.insert(key.clone());
+        if let Some(len) = binding.carry {
+            self.tuple_carries.insert(key.clone(), len);
         } else if !self.tuple_carries.is_empty() {
             self.tuple_carries.remove(&key);
         }

@@ -1505,6 +1505,34 @@ the test sources, the real JAX cases, stress markers, internal names, the four
 real projects, and the speed as information). It prints PASS or FAIL for each
 gate. Run it before each commit of an analyzer change.
 
+Truth-driven gaps (2026-11-22, each shape checked by `oracle/check.py`):
+- Tuple results. `pair = f(x)` for a function or module of this file whose
+  one `return` is a tuple literal (`user_callee`, `returns_tuple`) is a
+  tuple, never an array: before, a homogeneous tuple became one array
+  shape, and `pair[0]` dropped dim 0. The name is a tuple carry (no hint, no
+  hover) when the items share one shape, else unknown. `tuple_carries` now
+  maps the name to the number of items (0: not known, or an item may be a
+  tuple). `p[i]` gives the element only for an integer literal in range
+  (`tuple_element`, `tuple_index`), and `a, b, c = p` with a known count
+  that does not fit gives nothing. `f(x)[i]` gives item i, also of a
+  heterogeneous tuple.
+- Unpack of a module call: `mu, lv = self.enc(x)`, `model(x)`,
+  `model.encode(x)`, and flax `model.apply(variables, x)` (no `mutable`,
+  no `method`) give the items (`submodule_scope_result`, `Returned`).
+- Rows: `a, b = <expr>` for a call, attribute, or subscript that
+  `is_array_expr` proves one array (`jnp.moveaxis(a, -1, 0)`, `a.T`,
+  `np.percentile(x, [75, 25], axis=0)`) gives each target shape[1:]
+  (`array_rows`, `expression_rows`). A literal leading dim must equal the
+  number of targets. `.T`/`.mT` and `percentile`/`quantile` are array
+  expressions now.
+- torch: `x.sort(dim=1).values`, `.indices`, `[0]`, `[1]` of
+  `sort`/`max`/`min`/`topk`/`kthvalue`/`median`/`mode` give the item of the
+  unpack rule (`is_torch_pair_call`). A method form needs a torch receiver
+  (`is_torch_value`): `m.max(1)[0]` of a numpy array is a row, so it stays
+  unknown. `torch.max(x, y)[0]` stays unknown.
+- Open: `self(x)` that returns a tuple, and flax modules whose body has
+  inner gaps (`nn.Conv(..., padding="SAME")`).
+
 Test rule from the same audit: an expected shape in a test must come from the
 real library, not from the belief of the author. Eight tests asserted a wrong
 behavior as correct (`cumsum` without axis, `expand_as` to a wrong target,

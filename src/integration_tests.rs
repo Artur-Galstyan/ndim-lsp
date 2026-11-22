@@ -10000,11 +10000,12 @@ def f(a: Float[Array, \"3 4\"]):
         let analysis = analyze(code);
 
         assert!(analysis.errors.is_empty(), "{:?}", analysis.errors);
-        // One name holds the pair. The two names of an unpack hold arrays.
-        for name in ["a", "b", "c", "d"] {
+        // One name holds the pair. The two names of an unpack, `[0]`, and
+        // `.values` hold arrays.
+        for name in ["a", "b"] {
             assert_eq!(find_shape(&analysis, name), None, "{name}");
         }
-        for name in ["v", "i"] {
+        for name in ["c", "d", "v", "i"] {
             assert_eq!(find_shape(&analysis, name), Some(&shape(&["3"])), "{name}");
         }
     }
@@ -17013,6 +17014,170 @@ class Net(nn.Module):
             let want: Option<Vec<String>> = want.map(|dims| dims.iter().map(|dim| dim.to_string()).collect());
             assert_eq!(found(name), want, "{name}");
         }
+    }
+
+    /// Each expected shape here is the shape that the real library gives
+    /// (`oracle/check.py` runs these sources). A name bound to a tuple has no
+    /// shape, and `p[i]` picks an item only for an integer literal.
+    #[test]
+    fn tuple_names_items_and_rows() {
+        let jax_source = r#"import jax
+import jax.numpy as jnp
+import numpy as np
+import flax.linen as fnn
+from jaxtyping import Array, Float, PRNGKeyArray
+
+
+def two(x):
+    return x + 1, x * 2
+
+
+def mixed(x):
+    return x, x.sum(axis=0)
+
+
+class Head(fnn.Module):
+    @fnn.compact
+    def __call__(self, x):
+        a = fnn.Dense(4)(x)
+        return a, x
+
+
+def names(a: Float[Array, "b d"], i: int):
+    pair = two(a)
+    first = pair[0]
+    last = pair[-1]
+    named = pair[i - 1]
+    het = mixed(a)
+    het0 = het[0]
+    direct = mixed(a)[1]
+    s, t = two(a)
+    init = (a, a * 2)
+    k = init[1]
+    try:
+        q0, q1, q2 = pair
+    except ValueError:
+        pass
+    return first
+
+
+def rows(a: Float[Array, "b d"], m: Float[Array, "n 3"]):
+    x0, x1, x2 = m.T
+    y0, y1, y2 = jnp.moveaxis(m, -1, 0)
+    r0, r1 = jnp.stack([a, a])
+    p75, p25 = np.percentile(np.ones((5, 3)), [75, 25], axis=0)
+    return x0
+
+
+def flax_pair(key: PRNGKeyArray, x: Float[Array, "batch 10"]):
+    head = Head()
+    ha, hb = head.apply(head.init(key, x), x)
+    return ha
+"#;
+        let torch_source = r#"import numpy as np
+import torch
+import torch.nn as nn
+from jaxtyping import Float
+from torch import Tensor
+
+
+class Enc(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.mu = nn.Linear(8, 4)
+        self.lv = nn.Linear(8, 4)
+
+    def forward(self, x: Float[Tensor, "b 8"]):
+        return self.mu(x), self.lv(x)
+
+
+class Net(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.enc = Enc()
+        self.rnn = nn.LSTM(8, 6, batch_first=True)
+
+    def forward(self, x: Float[Tensor, "b 8"]):
+        both = self.enc(x)
+        mu, lv = self.enc(x)
+        b0 = both[0]
+        second = self.enc(x)[1]
+        seq = x[:, None, :].expand(-1, 3, -1)
+        out = self.rnn(seq)
+        o0 = out[0]
+        return mu
+
+
+def pairs(x: Float[Tensor, "b n"], m: Float[np.ndarray, "b n"]):
+    s1 = x.sort(dim=1).values
+    s2 = x.sort(dim=1)[0]
+    s4 = torch.sort(x, dim=0, descending=True)[1]
+    s5 = x.max(dim=1).values
+    s6 = x.max(1, keepdim=True)[0]
+    s7 = torch.min(x, dim=-1).indices
+    s8 = x.topk(2, dim=1).values
+    s9 = torch.topk(x, 2, dim=0)[1]
+    s11 = torch.max(x, x)[0]
+    s12 = m.max(1)[0]
+    return s1
+"#;
+        type Wants<'a> = &'a [(&'a str, Option<&'a [&'a str]>)];
+        let cases: [(&str, Wants); 2] = [
+            (
+                jax_source,
+                &[
+                    ("pair", None),
+                    ("first", Some(&["b", "d"])),
+                    ("last", Some(&["b", "d"])),
+                    ("named", None),
+                    ("het", None),
+                    ("het0", None),
+                    ("direct", Some(&["d"])),
+                    ("s", Some(&["b", "d"])),
+                    ("k", Some(&["b", "d"])),
+                    ("q2", None),
+                    ("x0", Some(&["n"])),
+                    ("y2", Some(&["n"])),
+                    ("r1", Some(&["b", "d"])),
+                    ("p25", Some(&["3"])),
+                    ("ha", Some(&["batch", "4"])),
+                    ("hb", Some(&["batch", "10"])),
+                ],
+            ),
+            (
+                torch_source,
+                &[
+                    ("both", None),
+                    ("mu", Some(&["b", "4"])),
+                    ("lv", Some(&["b", "4"])),
+                    ("b0", Some(&["b", "4"])),
+                    ("second", Some(&["b", "4"])),
+                    ("o0", None),
+                    ("s1", Some(&["b", "n"])),
+                    ("s2", Some(&["b", "n"])),
+                    ("s4", Some(&["b", "n"])),
+                    ("s5", Some(&["b"])),
+                    ("s6", Some(&["b", "1"])),
+                    ("s7", Some(&["b"])),
+                    ("s8", Some(&["b", "2"])),
+                    ("s9", Some(&["2", "n"])),
+                    ("s11", None),
+                    ("s12", None),
+                ],
+            ),
+        ];
+        for (source, wants) in cases {
+            let analysis = analyze(source);
+            assert!(analysis.errors.is_empty(), "{:?}", analysis.errors);
+            let found = |name: &str| analysis.scopes.iter().find_map(|scope| scope.shapes.get(name)).cloned();
+            for (name, want) in wants {
+                let want: Option<Vec<String>> = want.map(|dims| dims.iter().map(|dim| dim.to_string()).collect());
+                assert_eq!(found(name), want, "{name}");
+            }
+        }
+        // A name of a tuple shows no hint.
+        let hints = analyze(jax_source).assignment_shapes;
+        assert!(!hints.iter().any(|hint| hint.name == "pair"), "{hints:?}");
     }
 
     /// Each expected shape here is the shape that the real library gives

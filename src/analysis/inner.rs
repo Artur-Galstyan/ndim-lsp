@@ -36,7 +36,7 @@ struct Undo {
     name: String,
     shape: Option<Vec<String>>,
     set: Option<Vec<String>>,
-    carry: bool,
+    carry: Option<usize>,
     scalar_dim: Option<String>,
     masked: bool,
 }
@@ -122,8 +122,8 @@ impl Frame {
                     None => shapes.remove(&undo.name),
                 };
             }
-            if undo.carry {
-                ctx.tuple_carries.insert(key.clone());
+            if let Some(len) = undo.carry {
+                ctx.tuple_carries.insert(key.clone(), len);
             }
             if let Some(dim) = undo.scalar_dim {
                 ctx.scalar_dims.insert(key, dim);
