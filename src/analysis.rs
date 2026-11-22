@@ -48,7 +48,7 @@ use modules::{
 };
 use inner::{
     called_lambda, comprehension_names, is_builtin_call, is_single_array_argument, lambda_argument,
-    scan_lambda_output, shape_of_batched_lambda, shape_of_direct_lambda, shape_of_sum,
+    scan_lambda_output, shape_of_batched_lambda, shape_of_direct_lambda, shape_of_lambda_call, shape_of_sum,
 };
 
 /// With `NDIM_DUMP_SOURCES=<dir>`, each source that a test analyzes goes to
@@ -559,6 +559,8 @@ struct ShapeCtx<'a> {
     /// The names that some line of the file assigns a value that starts with
     /// `(`, found on first use. Only such a name can hold a tuple literal.
     tuple_names: std::cell::OnceCell<HashSet<String>>,
+    /// The names that some line of the file assigns a lambda (`named_lambda`).
+    lambda_names: std::cell::OnceCell<HashSet<String>>,
     /// The names that can hold a module of this file (`name_module`): a line
     /// assigns them `Class(...`, or a parameter has the annotation `Class`.
     module_holders: std::cell::OnceCell<HashSet<String>>,
@@ -3480,6 +3482,11 @@ fn shape_of_call(node: Node, ctx: &mut ShapeCtx) -> Option<Vec<String>> {
         return shape_of_direct_lambda(lambda, args_node, scope_idx, ctx);
     }
     if func_node.kind() == "identifier"
+        && let Some(lambda) = named_lambda(func_node, scope_idx, ctx)
+    {
+        return shape_of_direct_lambda(lambda, args_node, scope_idx, ctx);
+    }
+    if func_node.kind() == "identifier"
         && let Some(shape) = shape_of_sum(node, scope_idx, ctx)
     {
         return Some(shape);
@@ -3787,6 +3794,9 @@ fn shape_of_call(node: Node, ctx: &mut ShapeCtx) -> Option<Vec<String>> {
 
     // 2. vmap-target check
     if let Some(info) = ctx.vmap_target(&target, args_node) {
+        if info.wrapped.starts_with("lambda") {
+            return vmap_target_lambda(info.site, args_node, scope_idx, ctx);
+        }
         let result = apply_vmap_call(
             &info,
             &args,
@@ -3795,7 +3805,11 @@ fn shape_of_call(node: Node, ctx: &mut ShapeCtx) -> Option<Vec<String>> {
             ctx.scopes,
             ctx.original_shapes,
         );
-        return ctx.check(result, target, args_node.range()).flatten();
+        if let Some(shape) = ctx.check(result, target, args_node.range())? {
+            return Some(shape);
+        }
+        let axes = [(info.in_axes, info.out_axes)];
+        return vmapped_user_function(&info.wrapped, info.site, &axes, &args, scope_idx, args_node, ctx);
     }
 
     // 2b. `jax.lax.map(f, xs)` — maps `f` over the leading axis of `xs`,
@@ -3856,6 +3870,10 @@ fn shape_of_call(node: Node, ctx: &mut ShapeCtx) -> Option<Vec<String>> {
             }
             return None;
         }
+    }
+
+    if matches!(known, Some(KnownFunction::LaxCond | KnownFunction::LaxSwitch)) {
+        return lax_branches(matches!(known, Some(KnownFunction::LaxSwitch)), args_node, scope_idx, ctx);
     }
 
     // 3. User-defined function propagation.
@@ -3980,6 +3998,117 @@ fn shape_of_call(node: Node, ctx: &mut ShapeCtx) -> Option<Vec<String>> {
     }
 
     None
+}
+
+/// `jax.lax.cond(pred, true_fun, false_fun, *operands)` and
+/// `jax.lax.switch(index, [branches], *operands)`: the one shape that every
+/// branch gives on the operands. A keyword, a splat, or branches that are no
+/// list literal give nothing.
+fn lax_branches(switch: bool, args_node: Node, scope_idx: usize, ctx: &mut ShapeCtx) -> Option<Vec<String>> {
+    let mut cursor = args_node.walk();
+    let nodes: Vec<Node> = args_node.named_children(&mut cursor).filter(|arg| arg.kind() != "comment").collect();
+    if nodes.iter().any(|arg| matches!(arg.kind(), "keyword_argument" | "list_splat" | "dictionary_splat")) {
+        return None;
+    }
+    let (branches, operands) = if switch {
+        let list = match *nodes.get(1)? {
+            name if name.kind() == "identifier" => switch_branches_name(name, ctx)?,
+            list => list,
+        };
+        if !matches!(list.kind(), "list" | "tuple") {
+            return None;
+        }
+        let mut cursor = list.walk();
+        let branches: Vec<Node> = list.named_children(&mut cursor).filter(|arg| arg.kind() != "comment").collect();
+        (branches, &nodes[2..])
+    } else {
+        (nodes.get(1..3)?.to_vec(), nodes.get(3..)?)
+    };
+    let mut shape: Option<Vec<String>> = None;
+    for branch in &branches {
+        let output = branch_output(*branch, operands, scope_idx, ctx)?;
+        if shape.as_ref().is_some_and(|shape| *shape != output) {
+            return None;
+        }
+        shape = Some(output);
+    }
+    shape
+}
+
+/// The literal of `branches = [f, g]` for `lax.switch(i, branches, x)`: the one
+/// binding of the name, which the scope reads only as the branches of a
+/// `lax.switch`, so no statement changes the list.
+fn switch_branches_name<'t>(name: Node<'t>, ctx: &ShapeCtx) -> Option<Node<'t>> {
+    let text = ctx.text.get(name.byte_range())?;
+    let (owner, NameBinding::Values(values)) = nearest_binding(name, text, ctx) else {
+        return None;
+    };
+    let [list] = values[..] else {
+        return None;
+    };
+    let target = list.parent().filter(|parent| parent.kind() == "assignment")?.child_by_field_name("left")?;
+    let mut uses = Vec::new();
+    collect_identifiers(owner, text, ctx.text, &mut uses);
+    let read_by_switch = |use_: &Node| {
+        let Some(call) = use_.parent().filter(|args| args.kind() == "argument_list").and_then(|args| args.parent()) else {
+            return false;
+        };
+        let function = call.child_by_field_name("function").and_then(|function| ctx.text.get(function.byte_range()));
+        let resolved = function.map(|function| resolve_call_target(function, ctx.imports.at(call.start_byte())));
+        matches!(resolved.as_ref().and_then(classify_known_function), Some(KnownFunction::LaxSwitch))
+            && call.child_by_field_name("arguments").and_then(|args| find_positional_arg_node(args, 1)).is_some_and(|at| at.id() == use_.id())
+    };
+    uses.iter().all(|use_| use_.id() == target.id() || read_by_switch(use_)).then_some(list)
+}
+
+fn collect_identifiers<'t>(node: Node<'t>, name: &str, text: &str, out: &mut Vec<Node<'t>>) {
+    if node.kind() == "identifier" && text.get(node.byte_range()) == Some(name) {
+        out.push(node);
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_identifiers(child, name, text, out);
+    }
+}
+
+/// The return of one branch of `lax.cond` or `lax.switch` on `operands`: a
+/// lambda, a function of this file, or an elementwise function of one array.
+fn branch_output(branch: Node, operands: &[Node], scope_idx: usize, ctx: &mut ShapeCtx) -> Option<Vec<String>> {
+    if branch.kind() == "lambda" {
+        return shape_of_lambda_call(branch, operands, scope_idx, ctx);
+    }
+    let name = ctx.text.get(branch.byte_range())?;
+    if branch.kind() == "identifier" {
+        if let Some(lambda) = named_lambda(branch, scope_idx, ctx) {
+            return shape_of_lambda_call(lambda, operands, scope_idx, ctx);
+        }
+        if bound_in_expression(branch, name, ctx.text) {
+            return None;
+        }
+        let call_byte = branch.start_byte();
+        let callee_idx = find_callee_scope(name, call_byte, ctx.links, ctx.scopes)?;
+        let mut args = Vec::with_capacity(operands.len());
+        for operand in operands {
+            let value = ctx.text.get(operand.byte_range())?.to_string();
+            args.push(resolve_call_arg(CallArgument::Positional { value }, *operand, scope_idx, ctx)?);
+        }
+        let args_node = branch.parent()?;
+        let call = UserCall { name, display: name.to_string(), args: &args, args_node, call_byte };
+        return apply_user_function(callee_idx, call, scope_idx, ctx).flatten();
+    }
+    let resolved = resolve_call_target(name, ctx.imports.at(branch.start_byte()));
+    let [operand] = operands else {
+        return None;
+    };
+    let elementwise = branch.kind() == "attribute"
+        && classify_known_function(&resolved).is_none()
+        && is_shape_preserving_call(&resolved)
+        && !is_binary_elementwise_call(&resolved);
+    if !elementwise || is_tuple_value(*operand, scope_idx, ctx) {
+        return None;
+    }
+    shape_of_expression(*operand, ctx)
 }
 
 /// `jnp.maximum(a, b)` and the other two-operand elementwise functions
@@ -5958,6 +6087,7 @@ fn with_propagation<T>(
         module_index: Default::default(),
         annotation_symbols: Default::default(),
         tuple_names: Default::default(),
+        lambda_names: Default::default(),
         module_holders: Default::default(),
         rewritten_fields: Default::default(),
         int_names: HashSet::new(),
@@ -6919,6 +7049,14 @@ fn tuple_rhs_shapes(
                 );
             }
 
+            // `loss, grads = jax.value_and_grad(f)(x)`.
+            if func.kind() == "call"
+                && let Some(grad) = grad_transform(func, args_node, scope_idx, ctx)
+            {
+                let names = targets.iter().all(|target| matches!(target, TupleTarget::Name(_)));
+                return (grad.with_value && n_targets == 2 && names).then(|| vec![grad.value, grad.gradient]);
+            }
+
             // The layer of `self.<attr>` or of a local name in scope.
             let call_layer = match target.strip_prefix("self.") {
                 Some(attr) => ctx.self_attr_layer_at(attr, rhs.start_byte()),
@@ -7090,13 +7228,20 @@ fn tuple_rhs_shapes(
                     .and_then(|kw| kw.child_by_field_name("value"))
                     .or_else(|| find_positional_arg_node(args_node, 2));
 
+                // `xs=None` steps `length` times, and the body gets `None`.
+                let length = find_keyword_arg_node(args_node, "length", ctx.text.as_bytes())
+                    .and_then(|kw| kw.child_by_field_name("value"))
+                    .or_else(|| find_positional_arg_node(args_node, 3))
+                    .filter(|length| length.kind() == "integer")
+                    .and_then(|length| ctx.text.get(length.byte_range())?.parse::<usize>().ok());
                 let ys_shape = match (body_node, xs_node) {
                     (Some(body_node), Some(xs_node)) => {
+                        let xs = if xs_node.kind() == "none" { Err(length) } else { Ok(xs_node) };
                         scan_body_ys_shape(
                             body_node,
                             &init_shape,
                             init_is_tuple,
-                            xs_node,
+                            xs,
                             rhs.start_byte(),
                             ctx,
                         )
@@ -7918,39 +8063,116 @@ fn apply_vmap_call_chain(
 /// `argnums` names (the first one by default). `has_aux` and `with_logs`
 /// (jax 0.12.1) give a tuple, and so does a sequence of `argnums`.
 /// `None` when the call is no `jax.grad`, `Some(None)` when it has no shape.
+/// `jax.value_and_grad` is a tuple, so one name gets no shape.
 fn shape_of_inline_grad(
     inner_call: Node,
     outer_args: Node,
     scope_idx: usize,
     ctx: &mut ShapeCtx,
 ) -> Option<Option<Vec<String>>> {
+    let grad = grad_transform(inner_call, outer_args, scope_idx, ctx)?;
+    Some(grad.gradient.filter(|_| !grad.with_value))
+}
+
+/// A call of `jax.grad(f)`, `jax.value_and_grad(f)`, or
+/// `equinox.filter_value_and_grad(f)`.
+struct GradCall {
+    with_value: bool,
+    /// `[]`: jax refuses a function with any other result.
+    value: Option<Vec<String>>,
+    gradient: Option<Vec<String>>,
+}
+
+/// `grad(f)(args)`: the body of `f` runs on the arguments as a direct call
+/// runs it. The value and the gradient have a shape only without `has_aux`,
+/// `with_logs`, and a sequence of `argnums`, and for an argument that is no
+/// tuple.
+fn grad_transform(inner_call: Node, outer_args: Node, scope_idx: usize, ctx: &mut ShapeCtx) -> Option<GradCall> {
     let callee = ctx.text.get(inner_call.child_by_field_name("function")?.byte_range())?;
     let resolved = resolve_call_target(callee, ctx.imports.at(inner_call.start_byte()));
-    if resolved.parts != ["jax", "grad"] {
+    let (with_value, keywords_only) = match resolved.parts.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["jax", "grad"] => (false, false),
+        ["jax", "value_and_grad"] => (true, false),
+        ["equinox", "filter_value_and_grad"] => (true, true),
+        _ => return None,
+    };
+    let inner_args = inner_call.child_by_field_name("arguments")?;
+    let args = extract_call_arguments(inner_args, ctx.text).ok()?;
+    // jax differentiates only a function with a scalar result.
+    let returned = find_positional_arg_node(inner_args, 0)
+        .and_then(|function| differentiated_value(function, outer_args, scope_idx, ctx));
+    let value = returned.is_none_or(|shape| shape.is_empty()).then(Vec::new);
+    let mut argnum = 0usize;
+    let plain = args.iter().enumerate().all(|(position, arg)| match arg {
+        CallArgument::Positional { .. } if position == 0 => true,
+        CallArgument::Positional { value } if position == 1 && !keywords_only => {
+            value.parse().map(|at| argnum = at).is_ok()
+        }
+        CallArgument::Keyword { name, value } if name == "argnums" && !keywords_only => {
+            value.parse().map(|at| argnum = at).is_ok()
+        }
+        CallArgument::Keyword { name, value } if matches!(name.as_str(), "has_aux" | "with_logs") => value == "False",
+        CallArgument::Keyword { name, .. } => !keywords_only && matches!(name.as_str(), "holomorphic" | "allow_int"),
+        CallArgument::Positional { .. } => false,
+    });
+    let argument = find_positional_arg_node(outer_args, argnum).filter(|_| plain);
+    let gradient = match argument {
+        Some(argument) if !is_tuple_value(argument, scope_idx, ctx) => shape_of_expression(argument, ctx),
+        _ => None,
+    };
+    Some(GradCall { with_value, value: value.filter(|_| plain), gradient })
+}
+
+/// The return of the function that a `grad` transforms, called on the
+/// arguments of the transformed call: a lambda, or a function of this file.
+fn differentiated_value(function: Node, args_node: Node, scope_idx: usize, ctx: &mut ShapeCtx) -> Option<Vec<String>> {
+    if function.kind() == "lambda" {
+        return shape_of_direct_lambda(function, args_node, scope_idx, ctx);
+    }
+    if function.kind() != "identifier" {
         return None;
     }
-    let args = extract_call_arguments(inner_call.child_by_field_name("arguments")?, ctx.text).ok()?;
-    let mut argnum = 0usize;
-    for (position, arg) in args.iter().enumerate() {
-        let plain = match arg {
-            CallArgument::Positional { .. } if position == 0 => true,
-            CallArgument::Positional { value } if position == 1 => value.parse().map(|at| argnum = at).is_ok(),
-            CallArgument::Keyword { name, value } if name == "argnums" => value.parse().map(|at| argnum = at).is_ok(),
-            CallArgument::Keyword { name, value } if matches!(name.as_str(), "has_aux" | "with_logs") => value == "False",
-            CallArgument::Keyword { name, .. } => matches!(name.as_str(), "holomorphic" | "allow_int"),
-            CallArgument::Positional { .. } => false,
-        };
-        if !plain {
-            return Some(None);
-        }
+    if let Some(lambda) = named_lambda(function, scope_idx, ctx) {
+        return shape_of_direct_lambda(lambda, args_node, scope_idx, ctx);
     }
-    let Some(argument) = find_positional_arg_node(outer_args, argnum) else {
-        return Some(None);
+    let name = ctx.text.get(function.byte_range())?;
+    let call_byte = function.start_byte();
+    if bound_in_expression(function, name, ctx.text) {
+        return None;
+    }
+    let callee_idx = find_callee_scope(name, call_byte, ctx.links, ctx.scopes)?;
+    let raw_args = extract_call_arguments(args_node, ctx.text).ok()?;
+    let args = resolve_call_args(raw_args, args_node, scope_idx, ctx)?;
+    let call = UserCall { name, display: name.to_string(), args: &args, args_node, call_byte };
+    apply_user_function(callee_idx, call, scope_idx, ctx).flatten()
+}
+
+/// The lambda that the bare name `function` holds: the one binding of the name
+/// in the scope of the call is `name = lambda ...`.
+fn named_lambda<'t>(function: Node<'t>, scope_idx: usize, ctx: &ShapeCtx) -> Option<Node<'t>> {
+    let name = ctx.text.get(function.byte_range())?;
+    // Each called name comes here, so one pass over the lines decides first.
+    let lambda_names = ctx.lambda_names.get_or_init(|| {
+        ctx.text
+            .lines()
+            .filter_map(|line| {
+                let (target, value) = line.split_once('=')?;
+                let target = target.trim();
+                let is_name = !target.is_empty() && target.chars().all(|c| c.is_alphanumeric() || c == '_');
+                (is_name && value.trim_start().starts_with("lambda")).then(|| target.to_string())
+            })
+            .collect()
+    });
+    if !lambda_names.contains(name) {
+        return None;
+    }
+    let NameBinding::Values(values) = nearest_binding(function, name, ctx).1 else {
+        return None;
     };
-    if is_tuple_value(argument, scope_idx, ctx) {
-        return Some(None);
-    }
-    Some(shape_of_expression(argument, ctx))
+    let [value] = values[..] else {
+        return None;
+    };
+    (value.kind() == "lambda" && ctx.links.scope_index.lookup(value.start_byte()) == Some(scope_idx)).then_some(value)
 }
 
 /// Resolve an inline vmap application `vmap(callable)(args)` (issue #35),
@@ -8032,6 +8254,17 @@ fn shape_of_inline_vmap(
         if bound_in_expression(inner_call, &callable, ctx.text) {
             return None;
         }
+        if callable_node.kind() == "identifier"
+            && let Some(lambda) = named_lambda(callable_node, scope_idx, ctx)
+        {
+            return vmapped_lambda(lambda, &axes, outer_args_node, scope_idx, ctx);
+        }
+        if let Some(record) = ctx.local_layer(inner_call.start_byte(), &callable) {
+            let kind = ctx.layer_at(&record.kind, record.byte_position);
+            let outer_args = resolve_call_args(outer_args, outer_args_node, scope_idx, ctx)?;
+            let range = outer_args_node.range();
+            return apply_inline_vmap_layer_chain((&callable, &kind), &outer_args, &axes, scope_idx, range, ctx);
+        }
         if let Some(module) = name_module(inner_call, &callable, ctx) {
             let outer_args = resolve_call_args(outer_args, outer_args_node, scope_idx, ctx)?;
             return apply_vmapped_submodule(&module, &callable, &outer_args, &axes, scope_idx, outer_args_node, ctx);
@@ -8047,10 +8280,39 @@ fn shape_of_inline_vmap(
             ctx.scopes,
             ctx.original_shapes,
         );
-        return ctx.check(result, "", outer_args_node.range()).flatten();
+        if let Some(shape) = ctx.check(result, "", outer_args_node.range())? {
+            return Some(shape);
+        }
+        let site = inner_call.start_byte();
+        return vmapped_user_function(&callable, site, &axes, &outer_args, scope_idx, outer_args_node, ctx);
     }
 
     None
+}
+
+/// `jax.vmap(f)(xs)` for a function `f` of this file that the annotations
+/// alone do not answer: the body runs on the arguments of one example, as a
+/// direct call runs it (`apply_user_function`).
+fn vmapped_user_function(
+    callable: &str,
+    site: usize,
+    axes: &[(InAxes, isize)],
+    args: &[CallArgument],
+    scope_idx: usize,
+    args_node: Node,
+    ctx: &mut ShapeCtx,
+) -> Option<Vec<String>> {
+    let callee_idx = find_callee_scope(callable, site, ctx.links, ctx.scopes)?;
+    vmapped_call(args, axes, scope_idx, args_node, ctx, |peeled, ctx| {
+        let call = UserCall {
+            name: callable,
+            display: callable.to_string(),
+            args: peeled,
+            args_node,
+            call_byte: args_node.start_byte(),
+        };
+        apply_user_function(callee_idx, call, scope_idx, ctx).flatten()
+    })
 }
 
 /// `jax.vmap(lambda x: ...)(xs)`, also nested: the body is evaluated on the
@@ -8074,6 +8336,20 @@ fn vmapped_lambda(
     let raw_args = extract_call_arguments(args_node, ctx.text).ok()?;
     let args = resolve_call_args(raw_args, args_node, scope_idx, ctx)?;
     batched_lambda(lambda, axes, &args, args_node, scope_idx, ctx)
+}
+
+/// `vf = jax.vmap(lambda ...)` then `vf(xs)`: the `vmap` call at `site` is
+/// read as an inline one. Its lambda must stand in the scope of the call.
+fn vmap_target_lambda(site: usize, args_node: Node, scope_idx: usize, ctx: &mut ShapeCtx) -> Option<Vec<String>> {
+    let mut node = ctx.root.descendant_for_byte_range(site, site)?;
+    while node.kind() != "call" {
+        node = node.parent()?;
+    }
+    let (lambda, axes) = collect_vmap_axes(node, ctx)?;
+    if lambda.kind() != "lambda" || ctx.links.scope_index.lookup(lambda.start_byte()) != Some(scope_idx) {
+        return None;
+    }
+    vmapped_lambda(lambda, &axes, args_node, scope_idx, ctx)
 }
 
 /// `jax.lax.map(lambda x: ..., xs)`: the lambda runs on one row of `xs`.
@@ -9659,35 +9935,42 @@ fn scan_body_ys_shape(
     body_node: Node,
     init_shape: &[String],
     init_is_tuple: bool,
-    xs_node: Node,
+    xs: Result<Node, Option<usize>>,
     scan_call_byte: usize,
     ctx: &mut ShapeCtx,
 ) -> Option<Vec<String>> {
+    // The number of steps and the element: the leading dim of `xs` and the
+    // rest of it, or the `length` of a scan over `None`.
+    let step = |single: bool, ctx: &mut ShapeCtx| match xs {
+        Ok(xs_node) => {
+            let scope_idx = ctx.links.scope_index.lookup(scan_call_byte)?;
+            if single && !is_single_array_argument(xs_node, scope_idx, ctx) {
+                return None;
+            }
+            let xs_shape = shape_of_expression(xs_node, ctx)?;
+            let (leading, rest) = xs_shape.split_first()?;
+            Some((leading.clone(), Some(rest.to_vec())))
+        }
+        Err(length) => Some((length?.to_string(), None)),
+    };
     if body_node.kind() == "lambda" {
         let scope_idx = ctx.links.scope_index.lookup(scan_call_byte)?;
-        if !is_single_array_argument(xs_node, scope_idx, ctx) {
-            return None;
-        }
-        let xs_shape = shape_of_expression(xs_node, ctx)?;
-        let (leading, rest) = xs_shape.split_first()?;
+        let (leading, rest) = step(true, ctx)?;
         let output = scan_lambda_output(
             body_node,
             init_shape.to_vec(),
             init_is_tuple,
-            rest.to_vec(),
+            rest,
             scope_idx,
             ctx,
         )?;
-        return Some(std::iter::once(leading.clone()).chain(output).collect());
+        return Some(std::iter::once(leading).chain(output).collect());
     }
     let body_name = body_node.utf8_text(ctx.text.as_bytes()).ok()?;
     if body_name.contains('.') || bound_in_expression(body_node, body_name, ctx.text) {
         return None;
     }
-    let xs_shape = shape_of_expression(xs_node, ctx)?;
-    let (leading, rest) = xs_shape.split_first()?;
-    let leading = leading.clone();
-    let rest = rest.to_vec();
+    let (leading, rest) = step(false, ctx)?;
 
     let callee_idx = find_callee_scope(body_name, scan_call_byte, ctx.links, ctx.scopes)?;
     let all_params = ctx.scopes[callee_idx].all_params.clone();
@@ -9699,7 +9982,9 @@ fn scan_body_ys_shape(
             carries.push((carry_param.clone(), 0));
         }
     }
-    if let Some(elem_param) = all_params.get(1) {
+    if let Some(elem_param) = all_params.get(1)
+        && let Some(rest) = rest
+    {
         seeded.insert(elem_param.clone(), rest);
     }
 
@@ -10000,7 +10285,7 @@ fn is_shape_preserving_call(resolved: &ResolvedTarget) -> bool {
             "relu" | "sigmoid" | "softplus" | "silu" | "swish" | "gelu"
             | "elu" | "leaky_relu" | "selu" | "hard_sigmoid" | "hard_silu"
             | "hard_tanh" | "hard_swish" | "mish" | "celu" | "log_sigmoid"
-            | "log_softmax" | "softmax" | "standardize"
+            | "log_softmax" | "softmax" | "standardize" | "tanh"
         );
     }
 

@@ -236,6 +236,7 @@ pub fn classify_known_function(target: &ResolvedTarget) -> Option<KnownFunction>
             "map" => Some(KnownFunction::LaxMap),
             "cond" => Some(KnownFunction::LaxCond),
             "switch" => Some(KnownFunction::LaxSwitch),
+            "select" => Some(KnownFunction::LaxSelect),
             "while_loop" => Some(KnownFunction::LaxWhileLoop),
             "fori_loop" => Some(KnownFunction::LaxForiLoop),
             "conv_general_dilated" => Some(KnownFunction::LaxConvGeneralDilated),
@@ -1266,6 +1267,12 @@ fn apply_known_rule(
         KnownFunction::LaxWhileLoop => Ok(shape_arg(args, 2, &["init_val"], shapes).cloned()),
         KnownFunction::LaxForiLoop => Ok(shape_arg(args, 3, &["init_val"], shapes).cloned()),
         KnownFunction::LaxAssociativeScan => Ok(shape_arg(args, 1, &["elems"], shapes).cloned()),
+        // Both cases have one shape, and the predicate is a scalar or of that shape.
+        KnownFunction::LaxSelect => {
+            let on_true = shape_arg(args, 1, &["on_true"], shapes);
+            let on_false = shape_arg(args, 2, &["on_false"], shapes);
+            Ok(on_true.filter(|_| on_true == on_false).cloned())
+        }
         KnownFunction::LaxConvGeneralDilated => {
             apply_known_lax_conv_general_dilated(args, shapes)
         }

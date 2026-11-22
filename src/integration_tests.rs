@@ -17835,4 +17835,138 @@ def mapped(xs: Float[Array, "b n d"], w: Float[Array, "d k"], ys: Float[Array, "
             }
         }
     }
+
+    #[test]
+    fn jax_transforms_of_user_callables() {
+        let source = r#"import jax
+import jax.numpy as jnp
+import equinox as eqx
+from jaxtyping import Array, Float
+
+
+def sq(x):
+    return x * 2
+
+
+def dist(x, y):
+    return jnp.sum((x - y) ** 2)
+
+
+def two(a):
+    return a, a
+
+
+def grads(x: Float[Array, "n 3"], w: Float[Array, "k"]):
+    def energy(pos):
+        diff = pos[:, None, :] - pos[None, :, :]
+        return jnp.sum(diff)
+    g = jax.grad(energy)(x)
+    e, ge = jax.value_and_grad(energy)(x)
+    lv, lg = jax.value_and_grad(lambda y: (y ** 2).sum())(x)
+    qv, qg = eqx.filter_value_and_grad(lambda y: (y ** 2).sum())(x)
+    sv, sg = jax.value_and_grad(lambda a, b: (a * b[0]).sum(), argnums=1)(x, w)
+    (av, aux), ag = jax.value_and_grad(lambda y: ((y ** 2).sum(), y), has_aux=True)(x)
+    whole = jax.value_and_grad(energy)(x)
+    return g
+
+
+def lambdas(y: Float[Array, "b d"], flag: bool):
+    f = lambda z: -z + jnp.sin(z)
+    k1 = f(y)
+    h = lambda z: z
+    if flag:
+        h = lambda z: z[0]
+    k2 = h(y)
+    return k1
+
+
+def mapped(a: Float[Array, "n d"], b: Float[Array, "m d"], img: Float[Array, "n 3 8 8"]):
+    r0 = jax.vmap(sq)(a)
+    r1 = jax.vmap(dist, in_axes=(None, 0))(a[0], b)
+    r2 = jax.vmap(dist)(a, a)
+    vf = jax.vmap(sq)
+    r3 = vf(a)
+    inner = jax.vmap(lambda x, y: x - y, in_axes=(None, 0))
+    r4 = inner(a[0], b)
+    lin = eqx.nn.Linear(4, 2, key=jax.random.PRNGKey(1))
+    r5 = jax.vmap(lin)(b[:, :4])
+    conv = eqx.nn.Conv2d(3, 4, 3, key=jax.random.PRNGKey(1))
+    r6 = jax.vmap(conv)(img)
+    r7 = jax.vmap(two)(a)
+    r8 = jax.vmap(lambda t: (t, t))(a)
+    return r0
+
+
+def control(g: Float[Array, "b d"], x: Float[Array, "b d"], i: int):
+    u = jax.lax.cond(True, lambda v: v * 2, lambda v: v, g)
+    u2 = jax.lax.cond(False, lambda p, q: p + q, lambda p, q: p - q, g, x)
+    z = jax.lax.select(x > 0, x, jnp.zeros_like(x))
+    s = jax.lax.switch(i, [jnp.tanh, jnp.sin], x)
+    branches = [jax.nn.relu, jax.nn.tanh]
+    s2 = jax.lax.switch(i, branches, x)
+    grown = [jnp.tanh]
+    grown.append(jnp.sin)
+    s3 = jax.lax.switch(i, grown, x)
+    s4 = jax.lax.switch(i, [sq, jnp.sin], x)
+    return u
+
+
+def scans(x0: Float[Array, "4"]):
+    a = jnp.eye(4)
+    n = 10
+
+    def step(x, _):
+        x_next = a @ x
+        return x_next, x_next
+
+    c, path = jax.lax.scan(step, x0, None, length=10)
+    c2, path2 = jax.lax.scan(lambda h, _: (h, h * 2), x0, None, length=6)
+    c3, path3 = jax.lax.scan(step, x0, None, length=n)
+    return path
+"#;
+        let analysis = analyze(source);
+        assert!(analysis.errors.is_empty(), "{:?}", analysis.errors);
+        let found = |name: &str| analysis.scopes.iter().find_map(|scope| scope.shapes.get(name)).cloned();
+        let wants: &[(&str, Option<&[&str]>)] = &[
+            ("diff", Some(&["n", "n", "3"])),
+            ("g", Some(&["n", "3"])),
+            ("e", Some(&[])),
+            ("ge", Some(&["n", "3"])),
+            ("lv", Some(&[])),
+            ("lg", Some(&["n", "3"])),
+            ("qv", Some(&[])),
+            ("qg", Some(&["n", "3"])),
+            ("sv", Some(&[])),
+            ("sg", Some(&["k"])),
+            ("av", None),
+            ("aux", None),
+            ("ag", None),
+            ("whole", None),
+            ("k1", Some(&["b", "d"])),
+            ("k2", None),
+            ("r0", Some(&["n", "d"])),
+            ("r1", Some(&["m"])),
+            ("r2", Some(&["n"])),
+            ("r3", Some(&["n", "d"])),
+            ("r4", Some(&["m", "d"])),
+            ("r5", Some(&["m", "2"])),
+            ("r6", Some(&["n", "4", "6", "6"])),
+            ("r7", None),
+            ("r8", None),
+            ("u", Some(&["b", "d"])),
+            ("u2", Some(&["b", "d"])),
+            ("z", Some(&["b", "d"])),
+            ("s", Some(&["b", "d"])),
+            ("s2", Some(&["b", "d"])),
+            ("s3", None),
+            ("s4", Some(&["b", "d"])),
+            ("x_next", Some(&["4"])),
+            ("path", Some(&["10", "4"])),
+            ("path2", Some(&["6", "4"])),
+            ("path3", None),
+        ];
+        for (name, want) in wants {
+            assert_eq!(found(name), want.map(shape), "{name}");
+        }
+    }
 }

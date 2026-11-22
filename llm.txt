@@ -1148,13 +1148,14 @@ What works now
 21. Comprehensions and lambdas (`src/analysis/inner.rs`)
    - A body is evaluated once, where its result is used: a list comprehension
      in `stack`/`concatenate`, `sum` over a comprehension or generator, a
-     lambda given to `vmap`, `lax.map`, or `lax.scan`, and a direct lambda
-     call. The `Frame` binds the loop variable or parameter to the shapes of
+     lambda given to `vmap`, `lax.map`, `lax.scan`, `lax.cond`, `lax.switch`,
+     or `grad`, a direct lambda call, and a call of a name whose one binding
+     in the scope of the call is a lambda (`named_lambda`). The `Frame` binds the loop variable or parameter to the shapes of
      one iteration. Iterating needs a provable array. A dim spelled with the
      loop variable becomes unknown. A scan lambda with a tuple carry binds it
      unknown. Names a body binds are masked, so an outer name never leaks in.
    - Not evaluated: `ys = [f(x) for x in xs]` kept in a name, a lambda stored
-     in a name, set and dict comprehensions, filters or several `for` clauses
+     in a name with two bindings or in another scope, set and dict comprehensions, filters or several `for` clauses
      in stack, symbolic lengths, generators in `stack`, tuple results.
    - Dependency note: `names.rs` counts every identifier token as a read, so
      targets over-approximate; lambda parameters are skipped as reads.
@@ -1610,6 +1611,30 @@ Truth-driven gaps (2026-11-22, each shape checked by `oracle/check.py`):
   integer; `(None, 2)` and `(2, 4)` stay unknown.
 - Open: a factory or a module whose constructor argument is an expression
   (`Down(base, base * 2)`), and a factory with a docstring or a loop.
+- JAX transforms of user callables. `jax.grad(f)(x)`,
+  `jax.value_and_grad(f)(x)`, and `eqx.filter_value_and_grad(f)(x)` run the
+  body of `f` (a lambda, a lambda name, or a function of this file) on the
+  arguments as a direct call does (`grad_transform`, `differentiated_value`),
+  so a closure that only a grad calls gets hints (first call wins). The value
+  is `[]` (jax differentiates only a scalar result, a known other return gives
+  nothing), the gradient is the shape of the `argnums` argument. `has_aux`,
+  `with_logs`, a sequence of `argnums`, a tuple argument, a nested or starred
+  target, and one name for the pair give nothing. `jax.vmap(f)` of a function
+  that the annotations do not answer runs its body on one example
+  (`vmapped_user_function`), also through `vf = jax.vmap(f)`; `vf =
+  jax.vmap(lambda ...)` reads the lambda when it stands in the scope of the
+  call (`vmap_target_lambda`); `jax.vmap(lin)` of a local layer applies the
+  layer rule. A callee or lambda that returns a tuple gives nothing.
+  `lax.cond(p, t, f, *ops)` and `lax.switch(i, branches, *ops)` give the one
+  shape of all branches (lambda, function of this file, or a one-array
+  elementwise function such as `jnp.tanh`), else nothing (`lax_branches`); a
+  name of branches needs one list binding that only `lax.switch` reads
+  (`switch_branches_name`). `lax.select(p, a, b)` is the shape of `a` when `b`
+  has the same shape (`LaxSelect`). `lax.scan(f, init, None, length=N)` with
+  an integer literal N gives `[N] + y`; the body element is unknown.
+  `jax.nn.tanh` keeps the shape.
+- Open: `jax.vmap(m)(x)` for a module passed as a parameter, and the gradient
+  of a pytree (a module, a dict of params).
 
 Test rule from the same audit: an expected shape in a test must come from the
 real library, not from the belief of the author. Eight tests asserted a wrong

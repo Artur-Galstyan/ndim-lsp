@@ -707,6 +707,22 @@ pub(super) fn shape_of_direct_lambda(
     eval_lambda(lambda, scope_idx, params, ctx, single_output)
 }
 
+/// A lambda called with the positional arguments `operands`, as
+/// `jax.lax.cond` calls a branch.
+pub(super) fn shape_of_lambda_call(
+    lambda: Node,
+    operands: &[Node],
+    scope_idx: usize,
+    ctx: &mut ShapeCtx,
+) -> Option<Vec<String>> {
+    let given = operands
+        .iter()
+        .map(|operand| (None, argument_inner(*operand, scope_idx, ctx)))
+        .collect();
+    let params = complete_arguments(lambda, given, ctx)?;
+    eval_lambda(lambda, scope_idx, params, ctx, single_output)
+}
+
 /// A lambda whose parameters are the per-example shapes `examples` in order,
 /// and whose result is batched again by `finish`.
 pub(super) fn shape_of_batched_lambda(
@@ -737,7 +753,7 @@ pub(super) fn scan_lambda_output(
     lambda: Node,
     carry: Vec<String>,
     carry_is_tuple: bool,
-    element: Vec<String>,
+    element: Option<Vec<String>>,
     scope_idx: usize,
     ctx: &mut ShapeCtx,
 ) -> Option<Vec<String>> {
@@ -748,7 +764,8 @@ pub(super) fn scan_lambda_output(
     } else {
         Inner::Array(carry)
     };
-    let params = vec![(carry_name, carry), (element_name, Inner::Array(element))];
+    let element = element.map_or(Inner::Unknown, Inner::Array);
+    let params = vec![(carry_name, carry), (element_name, element)];
     eval_lambda(lambda, scope_idx, params, ctx, |body, ctx| {
         let body = unparenthesized(body)?;
         if body.kind() != "tuple" {

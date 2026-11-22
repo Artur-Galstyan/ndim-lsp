@@ -1355,6 +1355,7 @@ pub enum KnownFunction {
     LaxMap,
     LaxCond,
     LaxSwitch,
+    LaxSelect,
     LaxWhileLoop,
     LaxForiLoop,
     LaxConvGeneralDilated,
