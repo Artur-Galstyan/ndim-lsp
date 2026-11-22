@@ -36,5 +36,9 @@ for project in "noxton:2 errors, 1 warnings" "equinox:0 errors, 0 warnings" "muj
   gate "real code: $name" "$(echo "$line" | grep -q "$want" && echo ok || echo "$line (expected $want)")"
 done
 
-cargo test --release bench_large_file -- --ignored --nocapture 2>&1 | grep -i "analyze" | sed 's/^ */INFO  speed: /'
+# Speed: the median of the large file against the limit in oracle/speed-limit
+# (milliseconds, the median of the last accepted commit plus 10 percent).
+median=$(cargo test --release bench_large_file -- --ignored --nocapture 2>&1 | grep -i "analyze" | sed -E 's/.*median ([0-9.]+) ms.*/\1/')
+limit=$(cat oracle/speed-limit)
+gate "speed (${median} ms, limit ${limit} ms)" "$(awk -v m="$median" -v l="$limit" 'BEGIN { print (m != "" && m <= l) ? "ok" : "too slow" }')"
 exit $fail

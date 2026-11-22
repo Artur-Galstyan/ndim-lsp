@@ -1504,6 +1504,14 @@ All gates in one command: `sh oracle/gates.sh` (tests, clippy, outside truth on
 the test sources, the real JAX cases, stress markers, internal names, the four
 real projects, and the speed as information). It prints PASS or FAIL for each
 gate. Run it before each commit of an analyzer change.
+The last gate is the speed of `bench_large_file`: the median must not go over
+`oracle/speed-limit` (milliseconds). Package 2 of the truth-driven work made
+the analysis 60 percent slower (43 ms to 70 ms) with all other gates on PASS:
+it ran `nearest_binding`, which reads the body of the function, for each name
+in each call. A rule that looks at each call argument or each call must first
+decide with something that is cheap: a set made one time for the file
+(`tuple_names`, `module_holders`), the parameters of the scope, or a shape
+that is already known. Only then may it read bindings.
 
 Truth-driven gaps (2026-11-22, each shape checked by `oracle/check.py`):
 - Tuple results. `pair = f(x)` for a function or module of this file whose

@@ -551,6 +551,12 @@ struct ShapeCtx<'a> {
     /// The names the jaxtyping annotations of the file use as dims, found on
     /// first use. A constant of such a name stays a name (`integer_constant`).
     annotation_symbols: std::cell::OnceCell<HashSet<String>>,
+    /// The names that some line of the file assigns a value that starts with
+    /// `(`, found on first use. Only such a name can hold a tuple literal.
+    tuple_names: std::cell::OnceCell<HashSet<String>>,
+    /// The names that can hold a module of this file (`name_module`): a line
+    /// assigns them `Class(...`, or a parameter has the annotation `Class`.
+    module_holders: std::cell::OnceCell<HashSet<String>>,
     /// Names assigned an integer literal so far, to try them as constant dims.
     int_names: HashSet<String>,
     /// Per scope owner (a node id) and name: the integer the name stands for.
@@ -4052,6 +4058,12 @@ fn integer_constant(at: Node, name: &str, ctx: &ShapeCtx) -> Option<String> {
 /// The name of an `int` parameter that the body never binds again: its value
 /// is free, and the name stands for it.
 fn integer_parameter(at: Node, name: &str, ctx: &ShapeCtx) -> Option<String> {
+    // The cheap test first: the scope has this parameter with `: int`.
+    let scope_idx = ctx.links.scope_index.lookup(at.start_byte())?;
+    let function = ctx.scope_function_nodes[scope_idx]?;
+    if !ctx.scopes[scope_idx].all_params.iter().any(|param| param == name) || !has_int_annotation(function, name, ctx.text) {
+        return None;
+    }
     let (owner, NameBinding::Values(values)) = nearest_binding(at, name, ctx) else {
         return None;
     };
@@ -4295,6 +4307,22 @@ fn pad_widths_proven(args_node: Node, scope_idx: usize, ctx: &ShapeCtx) -> bool 
 /// `name`, such as `dims = (0, 2, 3)`. A tuple cannot change, so the name holds
 /// it wherever the scope reads it. `None` for a parameter.
 fn integer_tuple_of(at: Node, name: &str, ctx: &ShapeCtx) -> Option<String> {
+    // Each name in each call comes here, so one pass over the lines of the
+    // file decides first: only a name with `name = (...` can hold a tuple.
+    let tuple_names = ctx.tuple_names.get_or_init(|| {
+        ctx.text
+            .lines()
+            .filter_map(|line| {
+                let (target, value) = line.split_once('=')?;
+                let target = target.trim();
+                let is_name = !target.is_empty() && target.chars().all(|c| c.is_alphanumeric() || c == '_');
+                (is_name && value.trim_start().starts_with('(')).then(|| target.to_string())
+            })
+            .collect()
+    });
+    if !tuple_names.contains(name) {
+        return None;
+    }
     let NameBinding::Values(values) = nearest_binding(at, name, ctx).1 else {
         return None;
     };
@@ -5162,6 +5190,35 @@ fn constructed_module(
 /// arguments, so a result that needs one stays unknown, and it can hold a
 /// subclass, so a class with a subclass in the file is not taken.
 fn name_module(at: Node, name: &str, ctx: &ShapeCtx) -> Option<Submodule> {
+    // Each call of a plain name comes here, so one pass over the file
+    // decides first which names can hold a module at all.
+    let holders = ctx.module_holders.get_or_init(|| {
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let mut holders: HashSet<String> = ctx
+            .text
+            .lines()
+            .filter_map(|line| {
+                let (target, value) = line.split_once('=')?;
+                let target = target.split(':').next()?.trim();
+                let class = value.trim_start().split(|c: char| !is_word(c)).next()?;
+                (!target.is_empty() && target.chars().all(is_word) && ctx.hierarchy.class_named(class).is_some())
+                    .then(|| target.to_string())
+            })
+            .collect();
+        for (scope, function) in ctx.scope_function_nodes.iter().enumerate() {
+            let Some(function) = function else { continue };
+            for param in &ctx.scopes[scope].all_params {
+                let class = layer_dims::parameter_annotation(*function, param, ctx.text);
+                if class.is_some_and(|class| ctx.hierarchy.class_named(class).is_some()) {
+                    holders.insert(param.clone());
+                }
+            }
+        }
+        holders
+    });
+    if !holders.contains(name) {
+        return None;
+    }
     let (owner, binding) = nearest_binding(at, name, ctx);
     match binding {
         NameBinding::Values(values) => {
@@ -5655,6 +5712,8 @@ fn with_propagation<T>(
         module_values: Default::default(),
         module_index: Default::default(),
         annotation_symbols: Default::default(),
+        tuple_names: Default::default(),
+        module_holders: Default::default(),
         int_names: HashSet::new(),
         int_consts: Default::default(),
         call_time: Vec::new(),
@@ -7044,11 +7103,13 @@ fn user_callee(call: Node, ctx: &ShapeCtx) -> Option<UserCallee> {
         Some(UserCallee::Module { module, callee, flax_apply: false })
     };
     match func.kind() {
-        "identifier" if !bound_in_expression(args_node, target, ctx.text) && !ctx.is_loop_module(func, target) => {
-            match find_callee_scope(target, byte, ctx.links, ctx.scopes) {
-                Some(callee) => Some(UserCallee::Function(callee)),
-                None => module(name_module(func, target, ctx)?),
-            }
+        // `is_loop_module` reads the bindings of the scope, so it comes last.
+        "identifier" if !bound_in_expression(args_node, target, ctx.text) => {
+            let found = match find_callee_scope(target, byte, ctx.links, ctx.scopes) {
+                Some(callee) => UserCallee::Function(callee),
+                None => module(name_module(func, target, ctx)?)?,
+            };
+            (!ctx.is_loop_module(func, target)).then_some(found)
         }
         "attribute" => {
             let object = func.child_by_field_name("object")?;
@@ -9042,11 +9103,12 @@ fn left_out_defaults(callee_idx: usize, args: &[CallArgument], ctx: &ShapeCtx) -
         .iter()
         .filter(|param| !bound.iter().any(|(name, _)| name == *param))
         .filter(|param| !ctx.links.poisoned[callee_idx].contains(param.as_str()))
-        .filter(|param| {
+        // The default first: it is cheap, and few parameters have one.
+        .filter_map(|param| Some((param.clone(), integer_default(function, param, ctx.text)?)))
+        .filter(|(param, _)| {
             let (mut values, mut rebound) = (Vec::new(), false);
             collect_name_values(body, param, ctx.text, &mut values, &mut rebound) && !rebound
         })
-        .filter_map(|param| Some((param.clone(), integer_default(function, param, ctx.text)?)))
         .collect()
 }
 
