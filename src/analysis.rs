@@ -41,7 +41,7 @@ mod modules;
 
 pub(crate) use modules::LIBRARIES;
 use flow::{Marked, Replay, collect_flow};
-use layer_dims::{has_int_annotation, parameter_annotation};
+use layer_dims::{has_int_annotation, integer_default, parameter_annotation};
 use modules::{
     Field, Module, apply_module, apply_sequence_call, changed_in_place, field_of, imported_class,
     imported_module_of, loop_variables, shape_of_indexed_module_call, shape_of_loop_module_call,
@@ -463,6 +463,11 @@ struct ShapeCtx<'a> {
     /// (`a, b, c = x.shape`), so `reshape(a * b, c)` shows `b*s`. Dropped
     /// when the name is rebound.
     scalar_dims: HashMap<(usize, String), String>,
+    /// The integer defaults of the parameters that the call of a specialized
+    /// scope leaves out. `default_read` says that a rule used one, so the
+    /// result holds only for this call.
+    call_defaults: HashMap<(usize, String), String>,
+    default_read: Cell<bool>,
     /// Names whose current binding is a homogeneous tuple carry (`init = (h,
     /// c)`, a scan carry, a seeded carry parameter): the one shape stands for
     /// every element. Any other name with a shape is an array only when
@@ -3693,7 +3698,9 @@ fn shape_of_call(node: Node, ctx: &mut ShapeCtx) -> Option<Vec<String>> {
             _ => args,
         };
         let args = with_size_names(&known, false, args, args_node, scope_idx, ctx)?;
-        if ctx.infers_from_dim_name(&known, args_node, &args, scope_idx) {
+        if ctx.infers_from_dim_name(&known, args_node, &args, scope_idx)
+            || matches!(known, KnownFunction::Pad | KnownFunction::NumpyPad) && !pad_widths_proven(args_node, scope_idx, ctx)
+        {
             return None;
         }
         let result = apply_known_function(&known, &args, &ctx.scope_shapes(scope_idx));
@@ -3959,7 +3966,13 @@ fn scalar_dim_expr(node: Node, scope_idx: usize, ctx: &ShapeCtx) -> Option<Strin
             .scalar_dims
             .get(&(scope_idx, text.to_string()))
             .cloned()
-            .or_else(|| integer_constant(node, text, ctx)),
+            .or_else(|| {
+                let value = ctx.call_defaults.get(&(scope_idx, text.to_string())).cloned()?;
+                ctx.default_read.set(true);
+                Some(value)
+            })
+            .or_else(|| integer_constant(node, text, ctx))
+            .or_else(|| integer_parameter(node, text, ctx)),
         "parenthesized_expression" => scalar_dim_expr(node.named_child(0)?, scope_idx, ctx),
         "subscript" | "call" => shape_index_dim(node, scope_idx, ctx),
         // `self.heads` is a name of a size, like in an argument on its own.
@@ -4027,6 +4040,16 @@ fn integer_constant(at: Node, name: &str, ctx: &ShapeCtx) -> Option<String> {
     literal_constant(at, name, ctx)
 }
 
+/// The name of an `int` parameter that the body never binds again: its value
+/// is free, and the name stands for it.
+fn integer_parameter(at: Node, name: &str, ctx: &ShapeCtx) -> Option<String> {
+    let (owner, NameBinding::Values(values)) = nearest_binding(at, name, ctx) else {
+        return None;
+    };
+    let parameter = owner.kind() == "function_definition" && values.is_empty() && has_int_annotation(owner, name, ctx.text);
+    (parameter && !ctx.is_annotation_symbol(name)).then(|| name.to_string())
+}
+
 fn literal_constant(at: Node, name: &str, ctx: &ShapeCtx) -> Option<String> {
     let mut up = at.parent();
     let mut owner = None;
@@ -4088,7 +4111,7 @@ fn integer_literal_of(at: Node, name: &str, ctx: &ShapeCtx) -> Option<String> {
 /// writing it with real dimensions changes nothing.
 fn dim_list_text(node: Node, scope_idx: usize, ctx: &ShapeCtx) -> Option<String> {
     let source = ctx.text.get(node.byte_range())?;
-    if ctx.scalar_dims.is_empty() && ctx.int_names.is_empty() && !source.contains(".shape[") && !source.contains(".size(") {
+    if ctx.scalar_dims.is_empty() && ctx.call_defaults.is_empty() && ctx.int_names.is_empty() && !source.contains(".shape[") && !source.contains(".size(") {
         return None;
     }
     if !matches!(node.kind(), "tuple" | "list") {
@@ -4101,7 +4124,11 @@ fn dim_list_text(node: Node, scope_idx: usize, ctx: &ShapeCtx) -> Option<String>
     }
     let resolved: Vec<Option<String>> = elements
         .iter()
-        .map(|element| scalar_dim_expr(*element, scope_idx, ctx))
+        .map(|element| match element.kind() {
+            // The `(before, after)` pairs of `np.pad`.
+            "tuple" | "list" => dim_list_text(*element, scope_idx, ctx),
+            _ => scalar_dim_expr(*element, scope_idx, ctx),
+        })
         .collect();
     let written = |element: &Node| ctx.text.get(element.byte_range());
     if !elements
@@ -4177,10 +4204,13 @@ fn with_size_names(
         (KnownFunction::Sampler { at, spread: false, .. }, false) => positional.get(*at).copied(),
         (KnownFunction::Reshape | KnownFunction::BroadcastTo, false) => only(1),
         (KnownFunction::Reshape | KnownFunction::BroadcastTo, true) => only(0),
+        (KnownFunction::LaxDynamicSlice, false) => positional.get(2).copied(),
         _ => return Some(args),
     };
+    // `slice_sizes` is a sequence: an integer there is no size of rank 1.
+    let sequence_only = matches!(known, KnownFunction::LaxDynamicSlice);
     let keyword = args.iter().position(|arg| {
-        matches!(arg, CallArgument::Keyword { name, .. } if matches!(name.as_str(), "shape" | "size" | "newshape"))
+        matches!(arg, CallArgument::Keyword { name, .. } if matches!(name.as_str(), "shape" | "size" | "newshape" | "slice_sizes"))
     });
     let Some(index) = keyword.or(positional_size) else {
         return Some(args);
@@ -4198,11 +4228,11 @@ fn with_size_names(
         "keyword_argument" => node.child_by_field_name("value"),
         _ => Some(node),
     });
-    if written.and_then(|node| scalar_dim_expr(node, scope_idx, ctx)).as_deref() == Some(value.as_str()) {
+    if !sequence_only && written.and_then(|node| scalar_dim_expr(node, scope_idx, ctx)).as_deref() == Some(value.as_str()) {
         *value = format!("({value},)");
         return Some(args);
     }
-    if name_is_integer(at, value, ctx, &mut Vec::new()) {
+    if !sequence_only && name_is_integer(at, value, ctx, &mut Vec::new()) {
         *value = format!("({value},)");
         return Some(args);
     }
@@ -4220,6 +4250,60 @@ fn with_size_names(
     let source = ctx.text.get(literal.byte_range())?;
     *value = dim_list_text(literal, scope_idx, ctx).unwrap_or_else(|| source.to_string());
     Some(args)
+}
+
+/// Whether each width of `np.pad(x, pad_width)` is an integer literal or a dim
+/// that the analysis proves. Any other name may be a local with the name of a
+/// dim, or a pair.
+fn pad_widths_proven(args_node: Node, scope_idx: usize, ctx: &ShapeCtx) -> bool {
+    fn proven(node: Node, scope_idx: usize, ctx: &ShapeCtx) -> bool {
+        match node.kind() {
+            "tuple" | "list" | "parenthesized_expression" => {
+                let mut cursor = node.walk();
+                node.named_children(&mut cursor).all(|item| proven(item, scope_idx, ctx))
+            }
+            "dictionary" => {
+                let mut cursor = node.walk();
+                node.named_children(&mut cursor)
+                    .all(|pair| pair.child_by_field_name("value").is_some_and(|value| proven(value, scope_idx, ctx)))
+            }
+            "integer" => true,
+            _ => scalar_dim_expr(node, scope_idx, ctx).is_some(),
+        }
+    }
+    let mut cursor = args_node.walk();
+    let width = args_node.named_children(&mut cursor).enumerate().find_map(|(i, arg)| match arg.kind() {
+        "keyword_argument" => {
+            let name = arg.child_by_field_name("name")?;
+            (ctx.text.get(name.byte_range()) == Some("pad_width")).then(|| arg.child_by_field_name("value")).flatten()
+        }
+        _ => (i == 1).then_some(arg),
+    });
+    width.is_none_or(|width| proven(width, scope_idx, ctx))
+}
+
+/// The text of the tuple of integer literals that is the one binding of
+/// `name`, such as `dims = (0, 2, 3)`. A tuple cannot change, so the name holds
+/// it wherever the scope reads it. `None` for a parameter.
+fn integer_tuple_of(at: Node, name: &str, ctx: &ShapeCtx) -> Option<String> {
+    let NameBinding::Values(values) = nearest_binding(at, name, ctx).1 else {
+        return None;
+    };
+    let [literal] = values[..] else {
+        return None;
+    };
+    let scope = ctx.links.scope_index.lookup(literal.start_byte());
+    // `()` is no reduction in numpy but all axes in torch.
+    if literal.kind() != "tuple" || literal.named_child_count() == 0 || scope.is_some_and(|scope| ctx.scopes[scope].all_params.iter().any(|p| p == name)) {
+        return None;
+    }
+    let mut cursor = literal.walk();
+    let integers = literal.named_children(&mut cursor).all(|item| {
+        let text: String = ctx.text.get(item.byte_range()).unwrap_or_default().split_whitespace().collect();
+        let digits = text.strip_prefix('-').unwrap_or(&text);
+        matches!(item.kind(), "integer" | "unary_operator") && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    });
+    integers.then(|| ctx.text.get(literal.byte_range()).map(str::to_string)).flatten()
 }
 
 /// Resolve one argument from its matching AST node. Expressions without a
@@ -4246,6 +4330,12 @@ fn resolve_call_arg(
         return Some(match arg {
             CallArgument::Positional { .. } => CallArgument::Positional { value: dims },
             CallArgument::Keyword { name, .. } => CallArgument::Keyword { name, value: dims },
+        });
+    }
+    if let Some(literal) = (value_node.kind() == "identifier").then(|| integer_tuple_of(value_node, value, ctx)).flatten() {
+        return Some(match arg {
+            CallArgument::Positional { .. } => CallArgument::Positional { value: literal },
+            CallArgument::Keyword { name, .. } => CallArgument::Keyword { name, value: literal },
         });
     }
     if value.chars().all(|c| c.is_alphanumeric() || c == '_') {
@@ -5532,6 +5622,8 @@ fn with_propagation<T>(
         synthetics: HashMap::new(),
         synthetic_text: HashMap::new(),
         scalar_dims: HashMap::new(),
+        call_defaults: HashMap::new(),
+        default_read: Cell::new(false),
         tuple_carries: HashMap::new(),
         name_values: RefCell::new(HashMap::new()),
         scope_function_nodes: &scope_function_nodes,
@@ -8163,6 +8255,14 @@ fn apply_user_function(
     let Some(function) = ctx.scope_function_nodes[callee_idx] else {
         return Some(None);
     };
+    // The body with the defaults of this call can prove more than the body
+    // read at its definition.
+    if ctx.scopes[callee_idx].return_shape.is_none()
+        && !left_out_defaults(callee_idx, args, ctx).is_empty()
+        && let Some(shape) = apply_seeded_user_function(callee_idx, call_byte, args, scope_idx, ctx)
+    {
+        return Some(Some(shape));
+    }
     let bound = bound_parameters(function, ctx.text, args);
     if let Some(result) = bind_user_function_args(
         &ctx.scopes[callee_idx],
@@ -8608,10 +8708,12 @@ type CarryParams = Vec<(String, usize)>;
 /// Recursion/cycles: re-entering a scope already being specialized (a
 /// direct or mutual recursive call) returns `None` immediately, and the
 /// active-specialization stack is capped at `MAX_SPECIALIZATION_DEPTH`.
+#[allow(clippy::too_many_arguments)]
 fn specialize_callee_call(
     callee_idx: usize,
     seeded_params: HashMap<String, Vec<String>>,
     carry_params: CarryParams,
+    defaults: Vec<(String, String)>,
     call_byte: usize,
     replace_annotations: bool,
     ctx: &mut ShapeCtx,
@@ -8656,6 +8758,9 @@ fn specialize_callee_call(
         .extend(carry_params.into_iter().map(|(param, len)| ((callee_idx, param), len)));
     let errors_before = ctx.errors.len();
     let assignments_before = ctx.assignment_shapes.len();
+    let saved_defaults = ctx.call_defaults.clone();
+    ctx.call_defaults.extend(defaults.into_iter().map(|(param, value)| ((callee_idx, param), value)));
+    let read_before = ctx.default_read.replace(false);
 
     ctx.active_specializations.push(callee_idx);
     let reads_enclosing_live = ctx.links.parent[callee_idx].is_some_and(|parent| {
@@ -8684,6 +8789,9 @@ fn specialize_callee_call(
     if reads_enclosing_live {
         ctx.call_time.pop();
     }
+    ctx.call_defaults = saved_defaults;
+    // A default holds for this call only, not at the definition.
+    let is_first = !ctx.default_read.replace(read_before) && is_first;
     // An error in the body is one of its return statements.
     let body = func_node.byte_range();
     for err in ctx.errors[errors_before..].iter_mut().filter(|err| body.contains(&err.range.start_byte)) {
@@ -8840,7 +8948,8 @@ fn apply_seeded_user_function(
 ) -> Option<Vec<String>> {
     let (seeded, carries) = seed_params_from_call(callee_idx, args, caller_scope_idx, ctx);
     let dims = CalleeDims::new(callee_idx, &seeded, ctx)?;
-    let result = specialize_callee_call(callee_idx, seeded, carries, call_byte, false, ctx)?;
+    let defaults = left_out_defaults(callee_idx, args, ctx);
+    let result = specialize_callee_call(callee_idx, seeded, carries, defaults, call_byte, false, ctx)?;
     Some(dims.apply(&result.single?))
 }
 
@@ -8855,7 +8964,8 @@ fn apply_seeded_user_tuple(
 ) -> Option<Vec<Option<Vec<String>>>> {
     let (seeded, carries) = seed_params_from_call(callee_idx, args, caller_scope_idx, ctx);
     let dims = CalleeDims::new(callee_idx, &seeded, ctx)?;
-    let items = specialize_callee_call(callee_idx, seeded, carries, call_byte, false, ctx)?.tuple?;
+    let defaults = left_out_defaults(callee_idx, args, ctx);
+    let items = specialize_callee_call(callee_idx, seeded, carries, defaults, call_byte, false, ctx)?.tuple?;
     Some(items.into_iter().map(|item| item.map(|shape| dims.apply(&shape))).collect())
 }
 
@@ -8905,6 +9015,32 @@ impl CalleeDims {
 }
 
 /// A method's parameters without the leading `self`/`cls`.
+/// The parameters that a call of a scope leaves out, with their integer
+/// defaults, when the body never binds them again.
+fn left_out_defaults(callee_idx: usize, args: &[CallArgument], ctx: &ShapeCtx) -> Vec<(String, String)> {
+    let spread = |value: &str| value.starts_with('*');
+    let Some(function) = ctx.scope_function_nodes.get(callee_idx).copied().flatten() else {
+        return Vec::new();
+    };
+    let Some(body) = function.child_by_field_name("body") else {
+        return Vec::new();
+    };
+    if args.iter().any(|arg| matches!(arg, CallArgument::Positional { value } | CallArgument::Keyword { value, .. } if spread(value))) {
+        return Vec::new();
+    }
+    let bound = bound_parameters(function, ctx.text, args);
+    without_receiver(&ctx.scopes[callee_idx].all_params)
+        .iter()
+        .filter(|param| !bound.iter().any(|(name, _)| name == *param))
+        .filter(|param| !ctx.links.poisoned[callee_idx].contains(param.as_str()))
+        .filter(|param| {
+            let (mut values, mut rebound) = (Vec::new(), false);
+            collect_name_values(body, param, ctx.text, &mut values, &mut rebound) && !rebound
+        })
+        .filter_map(|param| Some((param.clone(), integer_default(function, param, ctx.text)?)))
+        .collect()
+}
+
 fn without_receiver(all_params: &[String]) -> &[String] {
     match all_params.first().map(String::as_str) {
         Some("self") | Some("cls") => &all_params[1..],
@@ -9015,7 +9151,8 @@ fn submodule_scope_result(
         }
         // The body runs in the dims of the caller.
         None => {
-            let ret = specialize_callee_call(callee_idx, seeded, carries, call_byte, true, ctx)?;
+            let defaults = left_out_defaults(callee_idx, args, ctx);
+            let ret = specialize_callee_call(callee_idx, seeded, carries, defaults, call_byte, true, ctx)?;
             let result = match ret.tuple {
                 Some(items) => Returned::Items(items),
                 None => Returned::One(ret.single?),
@@ -9205,7 +9342,7 @@ fn scan_body_ys_shape(
     }
 
     let dims = CalleeDims::new(callee_idx, &seeded, ctx)?;
-    let result = specialize_callee_call(callee_idx, seeded, carries, scan_call_byte, false, ctx)?;
+    let result = specialize_callee_call(callee_idx, seeded, carries, Vec::new(), scan_call_byte, false, ctx)?;
     let mut elems = result.tuple?;
     if elems.len() != 2 {
         return None;

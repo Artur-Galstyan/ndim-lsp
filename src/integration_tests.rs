@@ -16767,7 +16767,8 @@ def run(params, x: Float[Array, "b t 8"]):
             ("", "np.arange(0, 0.3, 0.1)", Some(vec!["3"]), 0),
             ("", "np.arange(3, 3)", Some(vec!["0"]), 0),
             ("n: int", "np.arange(0.5, n)", None, 0),
-            ("n: int", "np.arange(0, n, 2)", None, 0),
+            ("n: int", "np.arange(0, n, 2)", Some(vec!["ceil(n/2)"]), 0),
+            ("n: int", "np.arange(1, n, 2)", None, 0),
             ("n: int", "np.arange(1, n)", Some(vec!["n-1"]), 0),
             (x, "np.cumsum(x)", Some(vec!["n*d"]), 0),
             (x, "x.cumsum()", Some(vec!["n*d"]), 0),
@@ -17014,6 +17015,138 @@ class Net(nn.Module):
             let want: Option<Vec<String>> = want.map(|dims| dims.iter().map(|dim| dim.to_string()).collect());
             assert_eq!(found(name), want, "{name}");
         }
+    }
+
+    /// Each expected shape here is the shape that the real library gives
+    /// (`oracle/check.py` runs this source). A value that a rule reads is a
+    /// literal, a name with one tuple of integers, or a default that the call
+    /// leaves out. Any other value gives no shape and no error.
+    #[test]
+    fn argument_values_in_rules() {
+        let source = r#"import jax
+import jax.numpy as jnp
+import numpy as np
+import torch
+from jaxtyping import Array, Float, PRNGKeyArray
+from torch import Tensor
+
+
+def rotations(x: Float[Tensor, "b c h w"], k: int):
+    r_kw = torch.rot90(x, k=1, dims=(2, 3))
+    r_pos = torch.rot90(x, 1, (2, 3))
+    r_even = torch.rot90(x, 2, (2, 3))
+    r_method = x.rot90(1, [2, 3])
+    r_default = torch.rot90(x)
+    r_k = torch.rot90(x, k, (2, 3))
+    ax = (2, 3)
+    r_ax = torch.rot90(x, 1, ax)
+    return r_kw
+
+
+def np_rotations(a: Float[np.ndarray, "h w c"]):
+    n_axes = np.rot90(a, 1, axes=(1, 2))
+    n_neg = np.rot90(a, -1, (0, -1))
+    return n_axes
+
+
+def slices(x: Float[Array, "a b c d"]):
+    size = (x.shape[0], x.shape[1], 2, 3)
+    ds = jax.lax.dynamic_slice(x, (0, 0, 0, 0), size)
+    ds_lit = jax.lax.dynamic_slice(x, (0, 1, 0, 0), (2, 3, 1, 1))
+    return ds
+
+
+def reductions(x: Float[Tensor, "b c h w"], a: Float[Array, "n k"]):
+    dims = (0, 2, 3)
+    t_dims = x.sum(dims)
+    t_mean = torch.mean(x, dim=dims)
+    pair = (0, -1)
+    j_pair = jnp.sum(a, axis=pair)
+    empty = ()
+    t_empty = x.sum(empty)
+    return t_dims
+
+
+def reduce_last(x: Float[Array, "n k"], axis=-1):
+    m_def = jnp.max(x, axis=axis, keepdims=True)
+    return jnp.squeeze(m_def, axis=axis)
+
+
+def patchify(images: Float[Array, "b 8 8 c"], patch: int = 2):
+    b, h, w, c = images.shape
+    p_def = images.reshape(b, h // patch, patch, w // patch, patch, c)
+    return p_def
+
+
+def callers(images: Float[Array, "b 8 8 c"], x: Float[Array, "n k"]):
+    lse_default = reduce_last(x)
+    lse_given = reduce_last(x, 0)
+    patches = patchify(images)
+    return lse_default
+
+
+def samplers(key: PRNGKeyArray, x: Float[Tensor, "n"], n: int):
+    kx, ky = jax.random.split(key)
+    dx = jax.random.randint(kx, (), 0, 5)
+    nz = jax.random.normal(ky, shape=())
+    nu = np.random.uniform(0.0, 1.0, size=())
+    half = torch.arange(0, n, 2)
+    third = torch.arange(0, n, 3)
+    shifted = torch.arange(1, n, 2)
+    return half
+
+
+def pads(img: Float[np.ndarray, "h w"], k: Float[np.ndarray, "a b"]):
+    kh, kw = k.shape
+    padded = np.pad(img, ((kh // 2, kh // 2), (kw // 2, kw // 2)))
+    mixed = np.pad(img, ((1, 2), (kw, 0)))
+    return padded
+"#;
+        let analysis = analyze(source);
+        assert!(analysis.errors.is_empty(), "{:?}", analysis.errors);
+        let found = |name: &str| {
+            let shape = analysis.scopes.iter().find_map(|scope| scope.shapes.get(name))?;
+            Some(shape.iter().map(|dim| dim.replace(FREE_DIM, "")).collect::<Vec<_>>())
+        };
+        for (name, want) in [
+            ("r_kw", Some(vec!["b", "c", "w", "h"])),
+            ("r_pos", Some(vec!["b", "c", "w", "h"])),
+            ("r_even", Some(vec!["b", "c", "h", "w"])),
+            ("r_method", Some(vec!["b", "c", "w", "h"])),
+            ("r_default", Some(vec!["c", "b", "h", "w"])),
+            ("r_k", None),
+            ("r_ax", Some(vec!["b", "c", "w", "h"])),
+            ("n_axes", Some(vec!["h", "c", "w"])),
+            ("n_neg", Some(vec!["c", "w", "h"])),
+            ("ds", Some(vec!["a", "b", "2", "3"])),
+            ("ds_lit", Some(vec!["2", "3", "1", "1"])),
+            ("t_dims", Some(vec!["c"])),
+            ("t_mean", Some(vec!["c"])),
+            ("j_pair", Some(vec![])),
+            ("t_empty", None),
+            ("m_def", None),
+            ("p_def", Some(vec!["b", "8//patch", "patch", "8//patch", "patch", "c"])),
+            ("lse_default", Some(vec!["n"])),
+            ("lse_given", None),
+            ("patches", Some(vec!["b", "4", "2", "4", "2", "c"])),
+            ("dx", Some(vec![])),
+            ("nz", Some(vec![])),
+            ("nu", Some(vec![])),
+            ("half", Some(vec!["ceil(n/2)"])),
+            ("third", Some(vec!["ceil(n/3)"])),
+            ("shifted", None),
+            ("padded", Some(vec!["h+a//2+a//2", "w+b//2+b//2"])),
+            ("mixed", Some(vec!["h+3", "w+b"])),
+        ] {
+            let want: Option<Vec<String>> = want.map(|dims| dims.iter().map(|dim| dim.to_string()).collect());
+            assert_eq!(found(name), want, "{name}");
+        }
+        // `slice_sizes` from a name that is no tuple gives no rank to compare.
+        let opaque = "import jax\nfrom jaxtyping import Array, Float\n\ndef f(x: Float[Array, \"a b\"], size):\n    y = jax.lax.dynamic_slice(x, (0, 0), size)\n    return y\n";
+        assert_eq!(probe(opaque, "y"), (None, 0));
+        // A pad width from a name that is not a proven dim gives no shape.
+        let local = "import numpy as np\nfrom jaxtyping import Float\n\ndef f(x: Float[np.ndarray, \"n 4\"], cfg):\n    n = cfg.n\n    y = np.pad(x, ((n, n), (0, 0)))\n    return y\n";
+        assert_eq!(probe(local, "y"), (None, 0));
     }
 
     /// Each expected shape here is the shape that the real library gives

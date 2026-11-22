@@ -397,7 +397,9 @@ fn test_pad_cases() {
         ("pad_flat_four_widths_returns_none", vec![pos("x"), pos("(1, 2, 3, 4)")], &[("x", &["10", "20"])], Ok(None)),
         ("pad_axis_count_mismatch_returns_none", vec![pos("x"), pos("((1, 2), (3, 4), (5, 6))")], &[("x", &["10", "20"])], Ok(None)),
         ("pad_negative_width_returns_none", vec![pos("x"), pos("(-1, 2)")], &[("x", &["10", "20"])], Ok(None)),
-        ("pad_name_width_returns_none", vec![pos("x"), pos("((k, 2), (3, 4))")], &[("x", &["10", "20"])], Ok(None)),
+        // The analysis passes a name only when it proves the dim (`pad_widths_proven`).
+        ("pad_name_width_adds_the_dim", vec![pos("x"), pos("((k, 2), (3, 4))")], &[("x", &["10", "20"])], Ok(Some(&["10+k+2", "27"]))),
+        ("pad_name_pair_returns_none", vec![pos("x"), pos("(k, (3, 4))")], &[("x", &["10", "20"])], Ok(None)),
     ]);
 }
 

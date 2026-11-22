@@ -1532,6 +1532,25 @@ Truth-driven gaps (2026-11-22, each shape checked by `oracle/check.py`):
   unknown. `torch.max(x, y)[0]` stays unknown.
 - Open: `self(x)` that returns a tuple, and flax modules whose body has
   inner gaps (`nn.Conv(..., padding="SAME")`).
+- Argument values. A rule reads a value only when the file proves it; a
+  value that is present and not proven gives no shape, never the default.
+  `rot90` reads torch `dims=` and the method `x.rot90`; a `k` or axes that
+  is no literal gives nothing (odd k swaps, even k keeps).
+  `lax.dynamic_slice` reads `slice_sizes` only as a sequence (a name gives
+  its one tuple through `with_size_names`, else nothing, never a rank
+  error). A name whose one binding is a tuple of integer literals is that
+  tuple in any call (`integer_tuple_of`; `()` stays a name, torch reduces
+  all axes for it). An `int` parameter that the body never binds again is
+  its own name in size arithmetic (`integer_parameter`: `h // patch`).
+  Inside a specialization, a parameter that the call leaves out holds its
+  integer default (`left_out_defaults`, `call_defaults`); a body that read
+  one is not written back (`default_read`), so the definition stays
+  unknown. Sizes `()`/`[]` are rank 0. `arange(0, n, k)` is
+  `ceil(n/k)` (free). `np.pad` pairs may hold proven dims
+  (`pad_widths_proven`), other names give nothing.
+- Open: `self.<attr>` with one int write as a split size or axis (the
+  design marks such a field free), `f(x, 0)` with an int argument, and
+  `torch` reductions over `()` (they reduce all axes; the rule keeps them).
 
 Test rule from the same audit: an expected shape in a test must come from the
 real library, not from the belief of the author. Eight tests asserted a wrong

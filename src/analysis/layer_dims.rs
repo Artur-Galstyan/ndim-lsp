@@ -444,6 +444,15 @@ fn parameter<'t>(function: Node<'t>, name: &str, text: &str) -> Option<Node<'t>>
     })
 }
 
+/// The integer literal that is the default of parameter `name` of `function`.
+pub(super) fn integer_default(function: Node, name: &str, text: &str) -> Option<String> {
+    let value = parameter(function, name, text)?.child_by_field_name("value")?;
+    let literal: String = text.get(value.byte_range())?.split_whitespace().collect();
+    let digits = literal.strip_prefix('-').unwrap_or(&literal);
+    let integer = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    (matches!(value.kind(), "integer" | "unary_operator") && integer).then_some(literal)
+}
+
 /// Whether parameter `name` of `function` has a string as its default.
 fn has_string_default(function: Node, name: &str, text: &str) -> bool {
     parameter(function, name, text)

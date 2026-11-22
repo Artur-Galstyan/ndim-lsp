@@ -964,6 +964,7 @@ pub fn classify_method_call(method: &str) -> Option<KnownFunction> {
         "view_as" | "reshape_as" => Some(KnownFunction::ShapeAs),
         "expand_as" => Some(KnownFunction::ExpandAs),
         "flip" => Some(KnownFunction::Flip),
+        "rot90" => Some(KnownFunction::Rot90),
         "roll" => Some(KnownFunction::Roll),
         "item" => Some(KnownFunction::Item),
         "new_zeros" | "new_ones" | "new_empty" => Some(KnownFunction::NewSizeConstructor),
@@ -2671,7 +2672,9 @@ fn apply_known_arange(args: &[CallArgument]) -> Result<Option<Vec<String>>, Stri
         return Ok(None);
     }
     if step != "1" {
-        return Ok(None);
+        // `ceil((stop - start) / step)` also for a stop that is no integer.
+        let step = step.parse::<u64>().ok().filter(|_| start == "0" && is_named_size(&stop) && !stop.contains(FREE_DIM));
+        return Ok(step.map(|step| vec![format!("{FREE_DIM}ceil({}/{step})", factor_text(&stop))]));
     }
     if start == "0" {
         return Ok(Some(vec![stop]));
@@ -3765,6 +3768,9 @@ fn size_argument(value: &str, shapes: &dyn ShapeLookup, one_integer: bool) -> Op
     if let Some(array) = value.strip_suffix(".shape") {
         return shapes.shape(array).filter(|shape| !shape.iter().any(|dim| is_variadic_dim(dim))).cloned();
     }
+    if matches!(value.split_whitespace().collect::<String>().as_str(), "()" | "[]") {
+        return Some(Vec::new());
+    }
     if is_pure_literal(value) {
         return parse_shape_value(value).filter(|dims| dims.iter().all(|dim| !dim.starts_with('*') && is_balanced(dim)));
     }
@@ -4020,11 +4026,13 @@ fn apply_known_rot90(
         ));
     }
 
-    let (k_value, axes_value) = nth_two_positional_or_keywords(args, 1, &["k"], &["axes"]);
-    let k = k_value.and_then(parse_axis).unwrap_or(1);
-    let axes = axes_value
-        .and_then(parse_axis_list)
-        .unwrap_or_else(|| vec![0, 1]);
+    let (k_value, axes_value) = nth_two_positional_or_keywords(args, 1, &["k"], &["axes", "dims"]);
+    let (Some(k), Some(axes)) = (
+        k_value.map_or(Some(1), parse_axis),
+        axes_value.map_or(Some(vec![0, 1]), parse_axis_list).filter(|axes| !axes.contains(&isize::MIN)),
+    ) else {
+        return Ok(None);
+    };
     if axes.len() != 2 {
         return Err("rot90 expects exactly two axes".to_string());
     }
@@ -4053,22 +4061,28 @@ fn literal_items(text: &str) -> Option<Vec<&str>> {
 
 /// `np.pad`/`jnp.pad`: `pad_width` broadcasts to one `(before, after)` pair
 /// per axis, in axis order. Negative or other widths stay unknown.
-fn numpy_pad_pairs(width: &str, rank: usize) -> Option<Vec<(isize, isize)>> {
-    let int = |text: &str| text.trim().parse::<isize>().ok().filter(|value| *value >= 0);
+fn numpy_pad_pairs(width: &str, rank: usize) -> Option<Vec<(String, String)>> {
+    let int = |text: &str| text.trim().parse::<isize>().ok().filter(|value| *value >= 0).map(|value| value.to_string());
+    // Only an item of a pair is one integer: a name alone can hold a pair.
+    let item = |text: &str| {
+        let text = text.trim();
+        let size = !text.contains(FREE_DIM) && text.contains(char::is_alphabetic) && is_named_size(text) && is_one_size(text);
+        int(text).or_else(|| size.then(|| text.to_string()))
+    };
     let pair = |text: &str| match literal_items(text)?.as_slice() {
-        [value] => int(value).map(|value| (value, value)),
-        [before, after] => Some((int(before)?, int(after)?)),
+        [value] => int(value).map(|value| (value.clone(), value)),
+        [before, after] => Some((item(before)?, item(after)?)),
         _ => None,
     };
     if let Some(value) = int(width) {
-        return Some(vec![(value, value); rank]);
+        return Some(vec![(value.clone(), value); rank]);
     }
     if let Some(pair) = pair(width) {
         return Some(vec![pair; rank]);
     }
     let pairs = literal_items(width)?.into_iter().map(pair).collect::<Option<Vec<_>>>()?;
     match pairs.len() {
-        1 => Some(vec![pairs[0]; rank]),
+        1 => Some(vec![pairs[0].clone(); rank]),
         len if len == rank => Some(pairs),
         _ => None,
     }
@@ -4087,20 +4101,12 @@ fn apply_known_pad(
     let Some(pairs) = numpy_pad_pairs(pad_width, input_shape.len()) else {
         return Ok(None);
     };
-    let Some(additions) = pairs
-        .iter()
-        .map(|(before, after)| before.checked_add(*after))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return Ok(None);
+    let grown = |dim: &String, (before, after): &(String, String)| match (before.parse::<isize>(), after.parse::<isize>()) {
+        (Ok(before), Ok(after)) => Some(add_to_dim(dim, before.checked_add(after)?)),
+        _ if dim.contains(FREE_DIM) || dim.contains(UNKNOWN_DIM) => Some(UNKNOWN_DIM.to_string()),
+        _ => Some([dim.as_str(), before, after].into_iter().filter(|part| *part != "0").collect::<Vec<_>>().join("+")),
     };
-    Ok(Some(
-        input_shape
-            .iter()
-            .zip(additions.iter())
-            .map(|(dim, addition)| add_to_dim(dim, *addition))
-            .collect(),
-    ))
+    Ok(input_shape.iter().zip(&pairs).map(|(dim, pair)| grown(dim, pair)).collect())
 }
 
 /// `F.pad(x, pad)`: `pad` holds `(left, right)` pairs for the last dims, the
@@ -5106,8 +5112,9 @@ fn apply_known_lax_dynamic_slice(
     let Some((_, input_shape)) = first_array_arg_shape(args, shapes) else {
         return Ok(None);
     };
-    let Some(sizes) =
-        nth_positional_or_keyword(args, 2, &["slice_sizes"]).and_then(parse_shape_value)
+    let Some(sizes) = nth_positional_or_keyword(args, 2, &["slice_sizes"])
+        .filter(|sizes| sequence_inner(sizes.trim()).is_some())
+        .and_then(parse_shape_value)
     else {
         return Ok(None);
     };
