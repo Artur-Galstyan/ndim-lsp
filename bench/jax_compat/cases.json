@@ -1,5 +1,5 @@
 {
-  "version": "0.11.1",
+  "version": "0.12.1",
   "imports": "import jax\nimport jax.numpy as jnp\nfrom jax import lax\nimport jax.scipy.linalg as la\nimport jax.scipy.special as sp\nfrom jax.numpy import top_k as newest\nfrom jax.scipy.linalg import circulant as circle",
   "cases": [
     {"name": "top_k default", "inputs": {"x": [2, 5]}, "bind": "v, i", "call": "jnp.top_k(x, 3)", "shapes": {"v": [2, 3], "i": [2, 3]}},
@@ -85,6 +85,33 @@
     {"name": "erfcx scalar", "bind": "out", "call": "sp.erfcx(0.5)", "shapes": {"out": []}},
     {"name": "loggamma shape", "inputs": {"x": [2, 5]}, "bind": "out", "call": "sp.loggamma(x)", "shapes": {"out": [2, 5]}},
     {"name": "wofz named z", "inputs": {"x": [2, 5]}, "bind": "out", "call": "sp.wofz(z=x)", "shapes": {"out": [2, 5]}},
-    {"name": "byteswap method", "inputs": {"x": [2, 5]}, "bind": "out", "call": "x.byteswap()", "shapes": {"out": [2, 5]}}
+    {"name": "byteswap method", "inputs": {"x": [2, 5]}, "bind": "out", "call": "x.byteswap()", "shapes": {"out": [2, 5]}},
+    {"name": "sinpi", "inputs": {"x": [2, 5]}, "bind": "out", "call": "lax.sinpi(x * 0.5)", "shapes": {"out": [2, 5]}},
+    {"name": "cospi tanpi", "inputs": {"x": [2, 5]}, "bind": "out", "call": "lax.cospi(x * 0.5) + lax.tanpi(x * 0.25)", "shapes": {"out": [2, 5]}},
+    {"name": "asinpi acospi atanpi", "inputs": {"x": [2, 5]}, "bind": "out", "call": "lax.asinpi(x * 0.5) + lax.acospi(x * 0.5) + lax.atanpi(x * 0.5)", "shapes": {"out": [2, 5]}},
+    {"name": "exp2m1 log2p1", "inputs": {"x": [4]}, "bind": "out", "call": "lax.exp2m1(x * 0.5) + lax.log2p1(x * 0.5)", "shapes": {"out": [4]}},
+    {"name": "atan2pi", "inputs": {"x": [2, 5], "y": [2, 5]}, "bind": "out", "call": "lax.atan2pi(x * 0.5, y * 0.5)", "shapes": {"out": [2, 5]}},
+    {"name": "atan2pi rejects rank promotion", "inputs": {"x": [2, 5], "y": [5]}, "bind": "out", "call": "lax.atan2pi(x * 0.5, y * 0.5)", "error": true},
+    {"name": "fma", "inputs": {"x": [2, 5], "y": [2, 5], "z": [2, 5]}, "bind": "out", "call": "lax.fma(x * 0.5, y * 0.5, z * 0.5)", "shapes": {"out": [2, 5]}},
+    {"name": "fmuladd scalar", "inputs": {"x": [2, 5], "z": [2, 5]}, "bind": "out", "call": "lax.fmuladd(x * 0.5, 2.0, z * 0.5)", "shapes": {"out": [2, 5]}},
+    {"name": "gammaincinv broadcast", "inputs": {"x": [3, 1], "y": [4]}, "bind": "out", "call": "sp.gammaincinv(x * 2.0, y * 0.5)", "shapes": {"out": [3, 4]}},
+    {"name": "gammainccinv scalar", "inputs": {"y": [4]}, "bind": "out", "call": "sp.gammainccinv(2.0, y * 0.5)", "shapes": {"out": [4]}},
+    {"name": "bessel jn yn iv kn", "inputs": {"y": [4]}, "bind": "out", "call": "sp.jn(2, y * 0.5) + sp.yn(1, y * 0.5) + sp.iv(0, y * 0.5) + sp.kn(1, y * 0.5)", "shapes": {"out": [4]}},
+    {"name": "ndtri_exp", "inputs": {"y": [2, 3]}, "bind": "out", "call": "sp.ndtri_exp(y * -1.0)", "shapes": {"out": [2, 3]}},
+    {"name": "nanvar correction", "inputs": {"x": [2, 5]}, "bind": "out", "call": "jnp.nanvar(x * 0.5, axis=0, correction=1)", "shapes": {"out": [5]}},
+    {"name": "nanstd nanmean nanmax", "inputs": {"x": [2, 5]}, "bind": "out", "call": "jnp.nanstd(x * 0.5, axis=1) + jnp.nanmean(x * 0.5, axis=1) + jnp.nanmax(x * 0.5, axis=1)", "shapes": {"out": [2]}},
+    {"name": "minmax axis", "inputs": {"x": [2, 5]}, "bind": "lo, hi", "call": "jnp.minmax(x, axis=0)", "shapes": {"lo": [5], "hi": [5]}},
+    {"name": "at get", "inputs": {"x": [2, 5]}, "bind": "out", "call": "x.at[:, 1].get(strategy=\"gather\")", "shapes": {"out": [2]}},
+    {"name": "at set", "inputs": {"x": [2, 5], "y": [5]}, "bind": "out", "call": "x.at[0].set(y)", "shapes": {"out": [2, 5]}},
+    {"name": "random normal mode", "bind": "out", "call": "jax.random.normal(jax.random.key(0), (3, 2), mode=\"high\")", "shapes": {"out": [3, 2]}},
+    {"name": "random normal mode scalar", "bind": "out", "call": "jax.random.normal(jax.random.key(0), mode=\"high\")", "shapes": {"out": []}},
+    {"name": "truncated_normal mode", "bind": "out", "call": "jax.random.truncated_normal(jax.random.key(0), -1.0, 1.0, (4,), mode=\"high\")", "shapes": {"out": [4]}},
+    {"name": "bits streams is a tuple", "bind": "out", "call": "jax.random.bits(jax.random.key(0), (5,), num_streams=2)", "shapes": {"out": null}},
+    {"name": "bits", "bind": "out", "call": "jax.random.bits(jax.random.key(0), (5,))", "shapes": {"out": [5]}},
+    {"name": "multinomial batch shape", "inputs": {"x": [3]}, "bind": "out", "call": "jax.random.multinomial(jax.random.key(0), 10, x / 3.0, shape=(4, 5))", "shapes": {"out": [4, 5, 3]}},
+    {"name": "grad", "inputs": {"x": [2, 5]}, "bind": "out", "call": "jax.grad(lambda w: jnp.sum(w * w))(x * 0.5)", "shapes": {"out": [2, 5]}},
+    {"name": "grad argnums", "inputs": {"x": [2, 5], "y": [5]}, "bind": "out", "call": "jax.grad(lambda a, b: jnp.sum(a * b), argnums=1)(x * 0.5, y * 0.5)", "shapes": {"out": [5]}},
+    {"name": "grad with_logs is a tuple", "inputs": {"x": [2, 5]}, "bind": "out", "call": "jax.grad(lambda w: jnp.sum(w * w), with_logs=True)(x * 0.5)", "shapes": {"out": null}},
+    {"name": "grad has_aux is a tuple", "inputs": {"x": [2, 5]}, "bind": "out", "call": "jax.grad(lambda w: (jnp.sum(w * w), w), has_aux=True)(x * 0.5)", "shapes": {"out": null}}
   ]
 }

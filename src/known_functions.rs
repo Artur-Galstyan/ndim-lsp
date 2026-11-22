@@ -38,8 +38,8 @@ pub fn classify_known_function(target: &ResolvedTarget) -> Option<KnownFunction>
         return match name.as_str() {
             "transpose" => Some(KnownFunction::Transpose),
             "expand_dims" => Some(KnownFunction::ExpandDims),
-            "max" | "amax" => Some(KnownFunction::Max),
-            "min" | "amin" => Some(KnownFunction::Min),
+            "max" | "amax" | "nanmax" => Some(KnownFunction::Max),
+            "min" | "amin" | "nanmin" => Some(KnownFunction::Min),
             "minmax" if is_jax_numpy => Some(KnownFunction::MinMax),
             "vdot" => Some(KnownFunction::Vdot),
             "split" => Some(KnownFunction::Split),
@@ -79,8 +79,8 @@ pub fn classify_known_function(target: &ResolvedTarget) -> Option<KnownFunction>
             "extract" => Some(KnownFunction::Extract),
             "compress" => Some(KnownFunction::Compress),
             "histogram" => Some(KnownFunction::Histogram),
-            "median" => Some(KnownFunction::Reduction { axis: 1, keepdims: Some(4), q: None }),
-            "quantile" | "percentile" => {
+            "median" | "nanmedian" => Some(KnownFunction::Reduction { axis: 1, keepdims: Some(4), q: None }),
+            "quantile" | "percentile" | "nanquantile" | "nanpercentile" => {
                 Some(KnownFunction::Reduction { axis: 2, keepdims: Some(6), q: Some(1) })
             }
             "count_nonzero" => Some(KnownFunction::Reduction { axis: 1, keepdims: None, q: None }),
@@ -333,15 +333,16 @@ fn classify_array_function(name: &str) -> Option<KnownFunction> {
         "stack" => Some(KnownFunction::Stack),
         "reshape" => Some(KnownFunction::Reshape),
         "squeeze" => Some(KnownFunction::Squeeze),
-        "sum" => Some(KnownFunction::Sum),
-        "mean" => Some(KnownFunction::Mean),
-        "prod" => Some(KnownFunction::Prod),
-        "std" => Some(KnownFunction::Std),
-        "var" => Some(KnownFunction::Var),
+        // The `nan` forms have the signatures of the plain forms.
+        "sum" | "nansum" => Some(KnownFunction::Sum),
+        "mean" | "nanmean" => Some(KnownFunction::Mean),
+        "prod" | "nanprod" => Some(KnownFunction::Prod),
+        "std" | "nanstd" => Some(KnownFunction::Std),
+        "var" | "nanvar" => Some(KnownFunction::Var),
         "all" => Some(KnownFunction::All),
         "any" => Some(KnownFunction::Any),
-        "argmax" => Some(KnownFunction::ArgMax),
-        "argmin" => Some(KnownFunction::ArgMin),
+        "argmax" | "nanargmax" => Some(KnownFunction::ArgMax),
+        "argmin" | "nanargmin" => Some(KnownFunction::ArgMin),
         "argsort" => Some(KnownFunction::Argsort),
         "sort" => Some(KnownFunction::Sort),
         "cumsum" => Some(KnownFunction::Cumsum),
@@ -3782,7 +3783,11 @@ fn apply_known_sampler(
     spread: bool,
 ) -> Result<Option<Vec<String>>, String> {
     let positional = positional_arg_values(args);
-    if positional.iter().any(|value| value.starts_with('*')) {
+    // jax 0.12.1: `bits(..., num_streams=2)` gives a tuple of arrays.
+    let streams = args.iter().any(|arg| {
+        matches!(arg, CallArgument::Keyword { name, value } if name == "num_streams" && !matches!(value.trim(), "None" | "1"))
+    });
+    if streams || positional.iter().any(|value| value.starts_with('*')) {
         return Ok(None);
     }
     if spread {
@@ -3799,7 +3804,9 @@ fn apply_known_sampler(
             // The first argument of jax is the key.
             let parameters = positional.iter().skip(usize::from(!numpy)).map(String::as_str);
             let keywords = args.iter().filter_map(|arg| match arg {
-                CallArgument::Keyword { name, value } if !matches!(name.as_str(), "dtype" | "key" | "shape" | "size") => {
+                CallArgument::Keyword { name, value }
+                    if !matches!(name.as_str(), "dtype" | "key" | "shape" | "size" | "mode" | "out_sharding") =>
+                {
                     Some(value.as_str())
                 }
                 _ => None,

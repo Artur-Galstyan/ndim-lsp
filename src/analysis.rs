@@ -1966,7 +1966,12 @@ fn shape_of_subscript(node: Node, ctx: &mut ShapeCtx) -> Option<Vec<String>> {
     if let Some(element) = tuple_layer_element(node, value_node, ctx) {
         return element;
     }
-    let input_shape = input_shape?;
+    subscript_shape(node, value_node, input_shape?, ctx)
+}
+
+/// The shape of the subscript `node` on a value of `input_shape`.
+/// `value_node` is the child of `node` that holds the value.
+fn subscript_shape(node: Node, value_node: Node, input_shape: Vec<String>, ctx: &mut ShapeCtx) -> Option<Vec<String>> {
     let rank = input_shape.len();
 
     // Index nodes are every named child except the value.
@@ -3238,10 +3243,13 @@ fn shape_of_call(node: Node, ctx: &mut ShapeCtx) -> Option<Vec<String>> {
         && at.child_by_field_name("attribute").and_then(|name| ctx.text.get(name.byte_range())) == Some("at")
     {
         let update = ctx.text.get(func_node.child_by_field_name("attribute")?.byte_range())?;
-        if !matches!(update, "set" | "add" | "subtract" | "multiply" | "mul" | "divide" | "power" | "min" | "max" | "apply") {
-            return None;
-        }
-        return shape_of_expression(at.child_by_field_name("object")?, ctx);
+        let array = shape_of_expression(at.child_by_field_name("object")?, ctx)?;
+        return match update {
+            "set" | "add" | "subtract" | "multiply" | "mul" | "divide" | "power" | "min" | "max" | "apply" => Some(array),
+            // `x.at[index].get()` is `x[index]`.
+            "get" => subscript_shape(index, at, array, ctx),
+            _ => None,
+        };
     }
 
     // ── Call-of-a-call ──
@@ -3251,6 +3259,9 @@ fn shape_of_call(node: Node, ctx: &mut ShapeCtx) -> Option<Vec<String>> {
     if func_node.kind() == "call" {
         if let Some(shape) = shape_of_inline_vmap(func_node, args_node, scope_idx, ctx) {
             return Some(shape);
+        }
+        if let Some(result) = shape_of_inline_grad(func_node, args_node, scope_idx, ctx) {
+            return result;
         }
         return shape_of_inline_layer(func_node, args_node, scope_idx, ctx)
             .or_else(|| shape_of_inline_module(func_node, args_node, scope_idx, ctx));
@@ -7244,6 +7255,45 @@ fn apply_vmap_call_chain(
     }
 
     Ok(Some(output))
+}
+
+/// `jax.grad(f)(x, ...)`: the gradient has the shape of the argument that
+/// `argnums` names (the first one by default). `has_aux` and `with_logs`
+/// (jax 0.12.1) give a tuple, and so does a sequence of `argnums`.
+/// `None` when the call is no `jax.grad`, `Some(None)` when it has no shape.
+fn shape_of_inline_grad(
+    inner_call: Node,
+    outer_args: Node,
+    scope_idx: usize,
+    ctx: &mut ShapeCtx,
+) -> Option<Option<Vec<String>>> {
+    let callee = ctx.text.get(inner_call.child_by_field_name("function")?.byte_range())?;
+    let resolved = resolve_call_target(callee, ctx.imports.at(inner_call.start_byte()));
+    if resolved.parts != ["jax", "grad"] {
+        return None;
+    }
+    let args = extract_call_arguments(inner_call.child_by_field_name("arguments")?, ctx.text).ok()?;
+    let mut argnum = 0usize;
+    for (position, arg) in args.iter().enumerate() {
+        let plain = match arg {
+            CallArgument::Positional { .. } if position == 0 => true,
+            CallArgument::Positional { value } if position == 1 => value.parse().map(|at| argnum = at).is_ok(),
+            CallArgument::Keyword { name, value } if name == "argnums" => value.parse().map(|at| argnum = at).is_ok(),
+            CallArgument::Keyword { name, value } if matches!(name.as_str(), "has_aux" | "with_logs") => value == "False",
+            CallArgument::Keyword { name, .. } => matches!(name.as_str(), "holomorphic" | "allow_int"),
+            CallArgument::Positional { .. } => false,
+        };
+        if !plain {
+            return Some(None);
+        }
+    }
+    let Some(argument) = find_positional_arg_node(outer_args, argnum) else {
+        return Some(None);
+    };
+    if is_tuple_value(argument, scope_idx, ctx) {
+        return Some(None);
+    }
+    Some(shape_of_expression(argument, ctx))
 }
 
 /// Resolve an inline vmap application `vmap(callable)(args)` (issue #35),

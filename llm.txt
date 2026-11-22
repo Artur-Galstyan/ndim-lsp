@@ -31,8 +31,8 @@ Measured on the merged tree at `62e9ebd`. `ndim-lsp` is 0.1.1.
   `noxton/functions/geometry.py:79`; for the errors, the annotation
   `igate_preact: "num_heads seq_len"` is rank 2 but used as rank 3:
   `noxton/nn/xlstm.py:164`, `tests/test_xlstm.py:117`).
-- `bench/jax_compat/check.py` passes 84 shared runtime cases against real
-  JAX/jaxlib 0.11.1. `cargo test jax_compat_tests` checks the same fixtures
+- `bench/jax_compat/check.py` passes 111 shared runtime cases against real
+  JAX/jaxlib 0.12.1 (audit of 2026-11-22, see `bench/jax_compat/README.md`). `cargo test jax_compat_tests` checks the same fixtures
   through the analyzer, including inlay-hint records, plus symbolic/unknown
   inputs and namespace isolation. Rust tests do not require JAX.
 - `cargo test --release bench_large_file -- --ignored --nocapture` runs the
@@ -1492,6 +1492,13 @@ Module state (2026-11-11, each shape checked by `oracle/check.py`):
 - `vmap` takes `in_axes=(0, None)` (`InAxes`): one entry for each positional
   argument, and `None` leaves the argument as it is. A tuple with another
   count gives no shape, as jax refuses it.
+
+JAX 0.12.1 (2026-11-22): the rules are in `bench/jax_compat/README.md`. New in
+the analyzer: the new `jax.lax` and `jax.scipy.special` functions, the `nan`
+reductions, `jax.grad(f)(x)` (`shape_of_inline_grad`), `x.at[i].get()`
+(`subscript_shape`), and no shape for `random.bits(num_streams=...)`.
+`oracle/.venv` has jax 0.12.1. `oracle/check.py` also lists the arrays of a
+real run that have no shape from the tool (`no_shape` in the report).
 
 Test rule from the same audit: an expected shape in a test must come from the
 real library, not from the belief of the author. Eight tests asserted a wrong

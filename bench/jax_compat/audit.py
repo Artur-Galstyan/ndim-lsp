@@ -46,7 +46,7 @@ def public_exports(source):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", default="0.9.2")
-    parser.add_argument("--candidate", default="0.11.1")
+    parser.add_argument("--candidate", default="0.12.1")
     args = parser.parse_args()
     before = released_wheel(args.baseline)
     after = released_wheel(args.candidate)

@@ -1,4 +1,4 @@
-//! Shape rules for public array APIs added between JAX 0.9.2 and 0.11.1.
+//! Shape rules for public array APIs added between JAX 0.9.2 and 0.12.1.
 //! See bench/jax_compat/README.md for the release audit and runtime oracle.
 //! Reuse the parent module's dimension, argument, and broadcasting rules.
 
@@ -17,8 +17,16 @@ pub(super) fn classify(module: &[String], name: &str) -> Option<KnownFunction> {
                 parameters: &["x"],
                 rank_promotion: false,
             }),
-            "mulhi" => Some(KnownFunction::Elementwise {
+            "mulhi" | "atan2pi" => Some(KnownFunction::Elementwise {
                 parameters: &["x", "y"],
+                rank_promotion: false,
+            }),
+            // JAX 0.12.1.
+            "sinpi" | "cospi" | "tanpi" | "asinpi" | "acospi" | "atanpi" | "exp2m1" | "log2p1" => {
+                Some(KnownFunction::Elementwise { parameters: &["x"], rank_promotion: false })
+            }
+            "fma" | "fmuladd" => Some(KnownFunction::Elementwise {
+                parameters: &["a", "b", "c"],
                 rank_promotion: false,
             }),
             _ => None,
@@ -31,6 +39,11 @@ pub(super) fn classify(module: &[String], name: &str) -> Option<KnownFunction> {
             "boxcox" | "boxcox1p" => &["x", "lmbda"],
             "comb" => &["N", "k"],
             "owens_t" => &["h", "a"],
+            // JAX 0.12.1. The order of a Bessel function is one integer.
+            "ndtri_exp" => &["y"],
+            "gammaincinv" | "gammainccinv" => &["a", "y"],
+            "jn" | "yn" | "kn" => &["n", "z"],
+            "iv" => &["v", "z"],
             _ => return None,
         };
         return Some(KnownFunction::Elementwise {

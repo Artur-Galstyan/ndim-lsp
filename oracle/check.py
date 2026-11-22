@@ -284,7 +284,7 @@ def main():
     shapes, errors = tool_output(directory)
     os.chdir("/tmp")
     totals = defaultdict(int)
-    wrong, false_errors, missed = [], [], []
+    wrong, false_errors, missed, gaps = [], [], [], []
     for path in sorted(directory.rglob("*.py")):
         if ".venv" in path.parts:
             continue
@@ -324,6 +324,13 @@ def main():
                 totals["shapes_confirmed"] += 1
             else:
                 totals["shapes_not_decided"] += 1
+        # Lines where the real run gave an array and the tool gave no shape.
+        told = {(line, name) for line, name, _ in shapes.get(key, [])}
+        for (line, name), observed in sorted(trace.seen.items()):
+            assigned = re.match(rf"\s*(\(?[\w, ()]*\b{re.escape(name)}\b[\w, ()]*)=[^=]", lines[line - 1]) if 0 < line <= len(lines) else None
+            if assigned and (line, name) not in told and len(observed) == 1:
+                totals["arrays_without_a_tool_shape"] += 1
+                gaps.append({"file": key, "line": line, "code": text(line), "name": name, "runtime": sorted(observed)[0]})
         for line, message in errors.get(key, []):
             totals["tool_errors"] += 1
             if line in trace.done:
@@ -337,7 +344,7 @@ def main():
                 if not message.startswith(("NameError", "AttributeError", "ImportError", "ModuleNotFoundError")):
                     totals["runtime_shape_errors_without_tool_error"] += 1
                     missed.append({"file": key, "line": where, "code": text(where), "runtime": message})
-    report = {"totals": dict(totals), "wrong_shapes": wrong, "false_errors": false_errors, "missed_errors": missed}
+    report = {"totals": dict(totals), "wrong_shapes": wrong, "false_errors": false_errors, "missed_errors": missed, "no_shape": gaps}
     Path("/tmp/ndim-oracle").mkdir(exist_ok=True)
     Path("/tmp/ndim-oracle/report.json").write_text(json.dumps(report, indent=1, default=str))
     print(json.dumps(dict(totals), indent=1))
