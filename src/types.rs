@@ -1472,6 +1472,16 @@ pub enum KnownFunction {
     /// even-sized): `(*, 2*n, *) -> (*, n, *)`. Not shape-preserving, unlike
     /// the rest of the `torch.nn.functional` activation family.
     FunctionalGlu,
+    /// `F.unfold(input, kernel_size, dilation, padding, stride)`: `[N, C*k, L]`.
+    FunctionalUnfold,
+    /// `F.adaptive_{avg,max}_pool{1,2,3}d(input, output_size)`.
+    FunctionalAdaptivePool { spatial_rank: usize, max: bool },
+    CosineSimilarity,
+    Cdist,
+    Randperm,
+    TorchMultinomial,
+    /// `x.eq(y)` and the other torch comparison methods: the broadcast.
+    Compare,
     // torch.nn.utils.rnn
     PadSequence,
     /// Elementwise array arguments, in signature order. Other parameters do

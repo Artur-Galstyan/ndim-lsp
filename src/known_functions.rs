@@ -143,6 +143,12 @@ pub fn classify_known_function(target: &ResolvedTarget) -> Option<KnownFunction>
             "cartesian_prod" => Some(KnownFunction::CartesianProd),
             "block_diag" => Some(KnownFunction::BlockDiag),
             "linspace" | "logspace" => Some(KnownFunction::TorchLinspace),
+            "amax" | "amin" => Some(TORCH_REDUCTION),
+            "softmax" | "log_softmax" => Some(KnownFunction::Copy),
+            "cdist" => Some(KnownFunction::Cdist),
+            "randperm" => Some(KnownFunction::Randperm),
+            "multinomial" => Some(KnownFunction::TorchMultinomial),
+            "cosine_similarity" => Some(KnownFunction::CosineSimilarity),
             _ => classify_array_function(name),
         };
     }
@@ -187,6 +193,13 @@ pub fn classify_known_function(target: &ResolvedTarget) -> Option<KnownFunction>
             | "layer_norm" | "batch_norm" | "group_norm" | "instance_norm" => Some(KnownFunction::Copy),
             // `glu` halves a dim rather than preserving shape.
             "glu" => Some(KnownFunction::FunctionalGlu),
+            "unfold" => Some(KnownFunction::FunctionalUnfold),
+            "cosine_similarity" => Some(KnownFunction::CosineSimilarity),
+            "adaptive_avg_pool1d" | "adaptive_avg_pool2d" | "adaptive_avg_pool3d" | "adaptive_max_pool1d"
+            | "adaptive_max_pool2d" | "adaptive_max_pool3d" => {
+                let spatial_rank = name[name.len() - 2..name.len() - 1].parse().ok()?;
+                Some(KnownFunction::FunctionalAdaptivePool { spatial_rank, max: name.contains("max") })
+            }
             _ => None,
         };
     }
@@ -217,6 +230,7 @@ pub fn classify_known_function(target: &ResolvedTarget) -> Option<KnownFunction>
             "matrix_power" => Some(KnownFunction::LinalgMatrixPower),
             "multi_dot" => Some(KnownFunction::LinalgMultiDot),
             "slogdet" => Some(KnownFunction::LinalgSlogdet),
+            "vector_norm" if is_torch_linalg => Some(NORM),
             _ => None,
         };
     }
@@ -952,7 +966,8 @@ pub fn classify_method_call(method: &str) -> Option<KnownFunction> {
         | "floor" | "ceil" | "round" | "sign" | "exp_" | "log_" | "sqrt_" | "rsqrt_" | "abs_"
         | "neg_" | "sigmoid_" | "tanh_" | "relu_" | "sin_" | "cos_" | "square_" | "floor_"
         | "ceil_" | "round_" | "sign_" | "zero_" | "fill_" | "add_" | "sub_" | "mul_" | "div_"
-        | "pow_" | "clamp_" | "copy_" | "uniform_" | "normal_" => Some(KnownFunction::Copy),
+        | "pow_" | "clamp_" | "copy_" | "uniform_" | "normal_" | "numpy" | "requires_grad_" | "scatter_"
+        | "scatter_add" | "scatter_add_" | "index_add" | "index_add_" => Some(KnownFunction::Copy),
         "detach" => Some(KnownFunction::Detach),
         "contiguous" => Some(KnownFunction::Contiguous),
         "to" => Some(KnownFunction::To),
@@ -973,7 +988,7 @@ pub fn classify_method_call(method: &str) -> Option<KnownFunction> {
         "item" => Some(KnownFunction::Item),
         "new_zeros" | "new_ones" | "new_empty" => Some(KnownFunction::NewSizeConstructor),
         "new_full" => Some(KnownFunction::NewConstructor),
-        "clamp" | "clip" => Some(KnownFunction::Clamp),
+        "clamp" | "clip" | "clamp_min" | "clamp_max" => Some(KnownFunction::Clamp),
         "norm" => Some(NORM),
         "diagonal" => Some(KnownFunction::Diagonal),
         "tril" => Some(KnownFunction::Tril),
@@ -991,6 +1006,11 @@ pub fn classify_method_call(method: &str) -> Option<KnownFunction> {
         "kthvalue" => Some(KnownFunction::KthValue),
         "median" | "mode" => Some(KnownFunction::MedianDim),
         "where" => Some(KnownFunction::Where),
+        // Only torch tensors have these methods.
+        "amax" | "amin" => Some(TORCH_REDUCTION),
+        "diag" => Some(KnownFunction::Diag),
+        "multinomial" => Some(KnownFunction::TorchMultinomial),
+        "eq" | "ne" | "lt" | "le" | "gt" | "ge" => Some(KnownFunction::Compare),
         _ => None,
     }
 }
@@ -1327,6 +1347,93 @@ fn apply_known_rule(
         KnownFunction::Narrow => apply_known_narrow(args, shapes),
         KnownFunction::SelectDim => apply_known_select_dim(args, shapes),
         KnownFunction::Unfold => apply_known_unfold(args, shapes),
+        KnownFunction::FunctionalUnfold => apply_known_functional_unfold(args, shapes),
+        KnownFunction::FunctionalAdaptivePool { spatial_rank, max } => {
+            if *max && !flag_unset(args, 2, "return_indices") {
+                return Ok(None);
+            }
+            let Some((_, input)) = first_array_arg_shape(args, shapes) else {
+                return Ok(None);
+            };
+            let size = nth_positional_or_keyword(args, 1, &["output_size"]);
+            let literal = size.is_some_and(|size| size.trim().parse::<u64>().is_ok() || size.trim().starts_with('('));
+            if !literal || !(input.len() == spatial_rank + 1 || input.len() == spatial_rank + 2) {
+                return Ok(None);
+            }
+            Ok(crate::layers::adaptive_pool_shape(input, *spatial_rank, size.unwrap_or_default()))
+        }
+        KnownFunction::CosineSimilarity => {
+            let (Some(x1), Some(x2)) = (shape_arg(args, 0, &["x1"], shapes), shape_arg(args, 1, &["x2"], shapes)) else {
+                return Ok(None);
+            };
+            let Ok(mut output) = broadcast_two_shapes(x1, x2) else {
+                return Ok(None);
+            };
+            if output.is_empty() || has_variadic_dim(&output) {
+                return Ok(None);
+            }
+            let Ok(Some(dim)) = axis_at(args, 2, &["dim"], Some("1"), output.len(), "cosine_similarity") else {
+                return Ok(None);
+            };
+            output.remove(dim);
+            Ok(Some(output))
+        }
+        // `[..., n, d]` and `[..., m, d]` give `[..., n, m]`.
+        KnownFunction::Cdist => {
+            let (Some(x1), Some(x2)) = (shape_arg(args, 0, &["x1"], shapes), shape_arg(args, 1, &["x2"], shapes)) else {
+                return Ok(None);
+            };
+            if x1.len() < 2 || x2.len() < 2 || has_variadic_dim(x1) || has_variadic_dim(x2) {
+                return Ok(None);
+            }
+            let Ok(mut output) = broadcast_two_shapes(&x1[..x1.len() - 2], &x2[..x2.len() - 2]) else {
+                return Ok(None);
+            };
+            output.extend([x1[x1.len() - 2].clone(), x2[x2.len() - 2].clone()]);
+            Ok(Some(output))
+        }
+        // One size: an integer, or `(n,)` from `with_size_names`.
+        KnownFunction::Randperm => {
+            let size = match positional_arg_values(args).as_slice() {
+                [size] => size.clone(),
+                [] => nth_positional_or_keyword(args, 0, &["n"]).unwrap_or_default().to_string(),
+                _ => return Ok(None),
+            };
+            if size.trim().parse::<u64>().is_ok() {
+                return Ok(Some(vec![size.trim().to_string()]));
+            }
+            Ok(parse_shape_value(&size).filter(|dims| dims.len() == 1 && size.trim().starts_with('(')))
+        }
+        KnownFunction::TorchMultinomial => {
+            let Some((_, input)) = first_array_arg_shape(args, shapes) else {
+                return Ok(None);
+            };
+            let Some(samples) = nth_positional_or_keyword(args, 1, &["num_samples"]).and_then(|k| k.trim().parse::<u64>().ok())
+            else {
+                return Ok(None);
+            };
+            let replacement = nth_positional_or_keyword(args, 2, &["replacement"]).map(str::trim);
+            let categories = input.last().and_then(|c| c.parse::<u64>().ok());
+            if input.is_empty() || input.len() > 2 || (replacement != Some("True") && categories.is_some_and(|c| samples > c)) {
+                return Ok(None);
+            }
+            Ok(Some([&input[..input.len() - 1], &[samples.to_string()]].concat()))
+        }
+        KnownFunction::Compare => {
+            let Some((_, input)) = first_array_arg_shape(args, shapes) else {
+                return Ok(None);
+            };
+            let values = positional_arg_values(args);
+            let [_, other] = values.as_slice() else {
+                return Ok(None);
+            };
+            let other = match shapes.shape(other) {
+                Some(shape) => shape.clone(),
+                None if other.parse::<f64>().is_ok() || matches!(other.as_str(), "True" | "False") => Vec::new(),
+                None => return Ok(None),
+            };
+            Ok(broadcast_two_shapes(input, &other).ok())
+        }
         KnownFunction::ShapeAs | KnownFunction::ExpandAs => {
             let Some(other) = shape_arg(args, 1, &["other"], shapes) else {
                 return Ok(None);
@@ -3495,9 +3602,27 @@ fn apply_known_diag(
     let Some((_input_name, input_shape)) = first_array_arg_shape(args, shapes) else {
         return Ok(None);
     };
+    let offset = match nth_positional_or_keyword(args, 1, &["k", "diagonal"]) {
+        None => 0,
+        Some(k) => match k.trim().parse::<isize>() {
+            Ok(k) => k,
+            Err(_) => return Ok(None),
+        },
+    };
     match input_shape.as_slice() {
-        [n] => Ok(Some(vec![n.clone(), n.clone()])),
-        [m, n] => Ok(Some(vec![numeric_min_dim(m, n)])),
+        [n] if offset == 0 => Ok(Some(vec![n.clone(), n.clone()])),
+        [n] => {
+            let size = add_to_dim(n, offset.unsigned_abs() as isize);
+            Ok(Some(vec![size.clone(), size]))
+        }
+        [m, n] if offset == 0 => Ok(Some(vec![numeric_min_dim(m, n)])),
+        [m, n] => {
+            let (Ok(m), Ok(n)) = (m.parse::<isize>(), n.parse::<isize>()) else {
+                return Ok(None);
+            };
+            let size = if offset >= 0 { m.min(n - offset) } else { (m + offset).min(n) };
+            Ok(Some(vec![size.max(0).to_string()]))
+        }
         _ => Err(format!(
             "diag expects rank 1 or 2, got rank {}",
             input_shape.len()
@@ -4405,6 +4530,10 @@ fn apply_reduction(
     let Some(keepdims) = keepdims_raw.map_or(Some(false), parse_bool) else {
         return Ok(None);
     };
+    // torch `sum`/`mean`/`amax` reduce all dims over `()`, `any`/`all` none.
+    if (axis_at, keepdims_at) == (1, Some(2)) && axis_raw.and_then(parse_axis_list).is_some_and(|axes| axes.is_empty()) {
+        return Ok(None);
+    }
     let reduced = reduced_shape(input_shape, axis_raw, keepdims)?;
     Ok(reduced.map(|reduced| [leading, reduced].concat()))
 }
@@ -6436,12 +6565,18 @@ fn apply_known_unfold(
     let Some(step_raw) = nth_positional_or_keyword(args, 3, &["step"]) else {
         return Ok(None);
     };
-    let (Ok(d), Ok(sz), Ok(st)) = (
-        input_shape[dim].parse::<isize>(),
-        size_raw.trim().parse::<isize>(),
-        step_raw.trim().parse::<isize>(),
-    ) else {
+    let (Ok(sz), Ok(st)) = (size_raw.trim().parse::<isize>(), step_raw.trim().parse::<isize>()) else {
         return Ok(None);
+    };
+    let Ok(d) = input_shape[dim].parse::<isize>() else {
+        // A symbolic length has a known window count only for step 1.
+        if st != 1 || sz <= 0 || !is_named_size(&input_shape[dim]) {
+            return Ok(None);
+        }
+        let mut output = input_shape.clone();
+        output[dim] = add_to_dim(&input_shape[dim], 1 - sz);
+        output.push(sz.to_string());
+        return Ok(Some(output));
     };
     if st <= 0 || sz <= 0 || d < sz {
         return Err(format!(
@@ -6452,6 +6587,59 @@ fn apply_known_unfold(
     let mut output = input_shape.clone();
     output[dim] = ((d - sz) / st + 1).to_string();
     output.push(sz.to_string());
+    Ok(Some(output))
+}
+
+/// `F.unfold(input, kernel_size, dilation=1, padding=0, stride=1)` on
+/// `[N, C, H, W]` or `[C, H, W]`: `[N, C*kh*kw, L]`, with L the product of
+/// the window counts. A symbolic spatial dim needs stride 1.
+fn apply_known_functional_unfold(
+    args: &[CallArgument],
+    shapes: &dyn ShapeLookup,
+) -> Result<Option<Vec<String>>, String> {
+    let Some((_, input_shape)) = first_array_arg_shape(args, shapes) else {
+        return Ok(None);
+    };
+    if !matches!(input_shape.len(), 3 | 4) {
+        return Ok(None);
+    }
+    let seq = |at, name, default| parse_int_seq_arg(nth_positional_or_keyword(args, at, &[name]), 2, default);
+    let Some(kernel) = nth_positional_or_keyword(args, 1, &["kernel_size"]).and_then(|k| parse_int_seq_arg(Some(k), 2, 0))
+    else {
+        return Ok(None);
+    };
+    let (Some(dilation), Some(padding), Some(stride)) = (seq(2, "dilation", 1), seq(3, "padding", 0), seq(4, "stride", 1))
+    else {
+        return Ok(None);
+    };
+    if kernel.iter().chain(&dilation).chain(&stride).any(|v| *v < 1) || padding.iter().any(|p| *p < 0) {
+        return Ok(None);
+    }
+    let rank = input_shape.len();
+    let mut counts = Vec::new();
+    for i in 0..2 {
+        let Some(window) = dilated_window(kernel[i], dilation[i]) else {
+            return Ok(None);
+        };
+        let dim = &input_shape[rank - 2 + i];
+        let count = match dim.parse::<isize>() {
+            Ok(size) => match padded_size(size, padding[i], padding[i]).and_then(|padded| window_count(padded, window, stride[i])) {
+                Some(count) => count.to_string(),
+                None => return Ok(None),
+            },
+            Err(_) if stride[i] == 1 && is_named_size(dim) => {
+                let Some(offset) = padding[i].checked_mul(2).and_then(|p| p.checked_sub(window - 1)) else {
+                    return Ok(None);
+                };
+                add_to_dim(dim, offset)
+            }
+            Err(_) => return Ok(None),
+        };
+        counts.push(count);
+    }
+    let channels = multiply_dim(&input_shape[rank - 3], &(kernel[0] * kernel[1]).to_string());
+    let mut output = input_shape[..rank - 3].to_vec();
+    output.extend([channels, flattened_dim(&counts)]);
     Ok(Some(output))
 }
 

@@ -1566,8 +1566,9 @@ Truth-driven gaps (2026-11-22, each shape checked by `oracle/check.py`):
   `ceil(n/k)` (free). `np.pad` pairs may hold proven dims
   (`pad_widths_proven`), other names give nothing.
 - Open: `self.<attr>` with one int write as a split size or axis (the
-  design marks such a field free), `f(x, 0)` with an int argument, and
-  `torch` reductions over `()` (they reduce all axes; the rule keeps them).
+  design marks such a field free), and `f(x, 0)` with an int argument.
+  torch `sum`/`mean`/`amax` over `()` reduce all axes and `any`/`all` none,
+  so the torch reduction rule gives nothing for `()` (package 8).
 - Declared sizes. `with_free_argument_dims` gives an alias of
   `self.<attr>` (a field or a parameter of another method) the free mark
   when the written dim is an annotation symbol: `self.features` is never
@@ -1607,8 +1608,8 @@ Truth-driven gaps (2026-11-22, each shape checked by `oracle/check.py`):
   and layers. `self(x)` and `vmap(self)` run `__call__`, else `forward`,
   with the guards of `method_callee` (`self_call_callee`): a subclass
   override, a rebound `self`, or a call inside the method gives nothing.
-  `AdaptiveAvgPool2d((1, 1))` with one integer for each spatial dim is that
-  integer; `(None, 2)` and `(2, 4)` stay unknown.
+  `AdaptiveAvgPool2d((2, 4))` sets each spatial dim, `None` keeps the input
+  dim (`adaptive_pool_shape`); a name in the tuple gives nothing.
 - Open: a factory or a module whose constructor argument is an expression
   (`Down(base, base * 2)`), and a factory with a docstring or a loop.
 - JAX transforms of user callables. `jax.grad(f)(x)`,
@@ -1682,6 +1683,32 @@ Truth-driven gaps (2026-11-22, each shape checked by `oracle/check.py`):
   gives nothing.
 - Open: `np.stack(np.meshgrid(...))`, `meshgrid(..., sparse=True)`, and a
   `bins` name that holds an integer.
+- Torch tensor rules. Methods that only torch tensors have need no backend:
+  `numpy`, `requires_grad_`, `scatter_`, `scatter_add`, `index_add` keep the
+  receiver shape, `eq`/`ne`/`lt`/`le`/`gt`/`ge` broadcast (`Compare`, a
+  mismatch gives nothing), `amax`/`amin` (also `torch.amax`) are the torch
+  reduction, `clamp_min`/`clamp_max` the clamp rule, and `multinomial`.
+  A file that imports only torch and has `.numpy(` reads the methods of
+  `torch_method_reading` as a file with no known backend
+  (`converts_to_numpy`): `arr.repeat(2, 1)` of a numpy array is no torch
+  repeat. `diag(k)`: 1-D `[n + |k|]` twice, 2-D `min(m, n - k)` (k >= 0) or
+  `min(m + k, n)` with literal dims only; a k that is no literal gives
+  nothing (the old rule ignored k). `x.unfold(dim, size, step)` on a
+  symbolic dim needs step 1 (`T - size + 1`). `torch.softmax`/`log_softmax`
+  keep the shape, `torch.linalg.vector_norm` is `NORM`. `torch.cdist`:
+  `[..., n, d]`, `[..., m, d]` give the broadcast batch and `[n, m]`, no
+  error. `torch.randperm(n)` is `[n]` (`with_size_names`), and `x[perm]`
+  uses the integer-array index rule. `torch.multinomial(p, k)` is `[k]` or
+  `[b, k]` for a literal k; k over a literal category count without
+  `replacement=True` gives nothing. `F.unfold(input, kernel_size, dilation,
+  padding, stride)` on `[N, C, H, W]` or `[C, H, W]` is `[N, C*kh*kw, L]`
+  with literal arguments; a symbolic H or W needs stride 1.
+  `F.cosine_similarity(x1, x2, dim=1)` removes `dim` from the broadcast; a
+  mismatch or an axis that is no literal gives nothing.
+  `F.adaptive_{avg,max}_pool{1,2,3}d(x, size)` reads an integer or a tuple
+  (`None` keeps the dim); `return_indices` gives nothing.
+- Open: `x.diag(k)` on symbolic dims, `F.unfold` and `x.unfold` with a
+  symbolic dim and a step over 1, and torch `any(())`, which keeps the shape.
 
 Test rule from the same audit: an expected shape in a test must come from the
 real library, not from the belief of the author. Eight tests asserted a wrong

@@ -15999,7 +15999,9 @@ mod size_soundness_tests {
         let array = "def g(v: Float[Array, \"3 4\"]):\n    y = v[::-1]\n";
         assert_eq!(y_of(array), Some(shape(&["3", "4"])));
         let converted = "v = torch.zeros(3, 4)\nw = v.numpy()\ny = w[0]\n";
-        assert_eq!(y_of(converted), None);
+        assert_eq!(y_of(converted), Some(shape(&["4"])));
+        let reversed = "v = torch.zeros(3, 4)\nw = v.numpy()\ny = w[::-1]\n";
+        assert_eq!(y_of(reversed), Some(shape(&["3", "4"])));
         let positive = "v = torch.zeros(3, 4)\ny = v[::2]\n";
         assert_eq!(y_of(positive), Some(shape(&["2", "4"])));
     }
@@ -17216,7 +17218,7 @@ class Child(Base):
             ("f_steps", Some(vec!["b", "16", "16", "16"])),
             ("f_equal", image.clone()),
             ("f_pool", Some(vec!["b", "16", "1", "1"])),
-            ("f_half", None),
+            ("f_half", Some(vec!["b", "16", "16", "2"])),
             ("f_early", None),
             ("f_self", Some(vec!["b", "16", "16", "16"])),
             ("l_g", Some(vec!["b", "8", "4", "4"])),
@@ -18297,5 +18299,166 @@ def axes(x: Float[np.ndarray, "n d"], y: Float[Array, "n d"]):
         for (name, want) in wants {
             assert_eq!(found(name), want.map(shape), "{name}");
         }
+    }
+
+    /// torch tensor rules (`oracle/check.py` runs these sources): methods
+    /// that only torch tensors have, `softmax`, `cdist`, `randperm`,
+    /// `multinomial`, `F.unfold`, `cosine_similarity`, and adaptive pools.
+    #[test]
+    fn torch_tensor_rules() {
+        let source = r#"import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import numpy as np
+import jax.numpy as jnp
+from jaxtyping import Float
+from torch import Tensor
+
+
+def methods(x: Float[Tensor, "b 7"], m: Float[Tensor, "4 6"], v: Float[Tensor, "5"], w: Float[Tensor, "7"], k: int, t: float):
+    e1 = x.eq(2)
+    e2 = x.lt(w)
+    e3 = x.ge(x[:, None, :])
+    e4 = x.gt(t)
+    d1 = m.diag()
+    d2 = m.diag(1)
+    d3 = m.diag(-3)
+    d4 = v.diag(2)
+    d5 = torch.diag(v, diagonal=-1)
+    d6 = m.diag(k)
+    d7 = x.diag(1)
+    a1 = x.amax(dim=1)
+    a2 = torch.amin(x, 1, True)
+    a3 = x.amax()
+    a4 = x.amax(dim=())
+    a5 = torch.sum(x, dim=())
+    u1 = x.unfold(1, 2, 1)
+    u2 = x.unfold(-1, 3, 2)
+    u3 = x.unfold(0, 2, 2)
+    s1 = torch.zeros(11).scatter_add(0, torch.tensor([1, 2]), torch.ones(2))
+    s2 = torch.zeros(11, 3).index_add(0, torch.tensor([1, 2]), torch.ones(2, 3))
+    n1 = x.numpy()
+    n2 = x.detach().cpu().numpy()
+    n3 = torch.from_numpy(n2)
+    n4 = jnp.asarray(n2)
+    r1 = x.requires_grad_(True)
+    c1 = x.clamp_min(1e-3)
+    vn1 = torch.linalg.vector_norm(x, dim=-1, keepdim=True)
+    vn2 = torch.linalg.vector_norm(x)
+    vn3 = torch.linalg.vector_norm(x, 2, 0)
+    return e1
+
+
+def functions(x: Float[Tensor, "b 7"], a: Float[Tensor, "n 3"], c: Float[Tensor, "m 3"], img: Float[Tensor, "b 3 10 12"], pad: int, size: int):
+    p1 = torch.softmax(x, dim=-1)
+    p2 = torch.log_softmax(x, 1)
+    cd1 = torch.cdist(a, c)
+    cd2 = torch.cdist(a[None], c)
+    rp1 = torch.randperm(x.shape[0])
+    rp2 = torch.randperm(9)
+    sel = x[rp1]
+    masked = x[x > 0]
+    mn1 = torch.multinomial(p1, num_samples=2)
+    mn2 = torch.multinomial(p1[0], 3)
+    mn3 = p1.multinomial(9, replacement=True)
+    uf1 = F.unfold(img, kernel_size=2, stride=2)
+    uf2 = F.unfold(img, 3, padding=1)
+    uf3 = F.unfold(img, 3, dilation=2)
+    uf4 = F.unfold(img[0], (2, 3), stride=2)
+    uf5 = F.unfold(img, 3, padding=pad)
+    cs1 = F.cosine_similarity(x[:, None, :], x[None, :, :], dim=-1)
+    cs2 = F.cosine_similarity(x, x)
+    cs3 = F.cosine_similarity(x, x, dim=size - 2)
+    ap1 = F.adaptive_avg_pool2d(img, (5, 7))
+    ap2 = F.adaptive_max_pool2d(img, (5, None))
+    ap3 = F.adaptive_avg_pool2d(img, 1)
+    ap4 = nn.AdaptiveAvgPool2d((2, 4))(img)
+    ap5 = nn.AdaptiveMaxPool2d((None, 3))(img)
+    ap6 = F.adaptive_avg_pool2d(img, size)
+    return p1
+"#;
+        let analysis = analyze(source);
+        assert!(analysis.errors.is_empty(), "{:?}", analysis.errors);
+        let found = |name: &str| analysis.scopes.iter().find_map(|scope| scope.shapes.get(name)).cloned();
+        let wants: [(&str, Option<&[&str]>); 55] = [
+            ("e1", Some(&["b", "7"])),
+            ("e2", Some(&["b", "7"])),
+            ("e3", Some(&["b", "b", "7"])),
+            ("e4", Some(&["b", "7"])),
+            ("d1", Some(&["4"])),
+            ("d2", Some(&["4"])),
+            ("d3", Some(&["1"])),
+            ("d4", Some(&["7", "7"])),
+            ("d5", Some(&["6", "6"])),
+            ("d6", None),
+            ("d7", None),
+            ("a1", Some(&["b"])),
+            ("a2", Some(&["b", "1"])),
+            ("a3", Some(&[])),
+            ("a4", None),
+            ("a5", None),
+            ("u1", Some(&["b", "6", "2"])),
+            ("u2", Some(&["b", "3", "3"])),
+            ("u3", None),
+            ("s1", Some(&["11"])),
+            ("s2", Some(&["11", "3"])),
+            ("n1", Some(&["b", "7"])),
+            ("n2", Some(&["b", "7"])),
+            ("n3", Some(&["b", "7"])),
+            ("n4", Some(&["b", "7"])),
+            ("r1", Some(&["b", "7"])),
+            ("c1", Some(&["b", "7"])),
+            ("vn1", Some(&["b", "1"])),
+            ("vn2", Some(&[])),
+            ("vn3", Some(&["7"])),
+            ("p1", Some(&["b", "7"])),
+            ("p2", Some(&["b", "7"])),
+            ("cd1", Some(&["n", "m"])),
+            ("cd2", Some(&["1", "n", "m"])),
+            ("rp1", Some(&["b"])),
+            ("rp2", Some(&["9"])),
+            ("sel", Some(&["b", "7"])),
+            ("masked", None),
+            ("mn1", Some(&["b", "2"])),
+            ("mn2", Some(&["3"])),
+            ("mn3", Some(&["b", "9"])),
+            ("uf1", Some(&["b", "12", "30"])),
+            ("uf2", Some(&["b", "27", "120"])),
+            ("uf3", Some(&["b", "27", "48"])),
+            ("uf4", Some(&["18", "25"])),
+            ("uf5", None),
+            ("cs1", Some(&["b", "b"])),
+            ("cs2", Some(&["b"])),
+            ("cs3", None),
+            ("ap1", Some(&["b", "3", "5", "7"])),
+            ("ap2", Some(&["b", "3", "5", "12"])),
+            ("ap3", Some(&["b", "3", "1", "1"])),
+            ("ap4", Some(&["b", "3", "2", "4"])),
+            ("ap5", Some(&["b", "3", "10", "3"])),
+            ("ap6", None),
+        ];
+        for (name, want) in wants {
+            assert_eq!(found(name), want.map(shape), "{name}");
+        }
+
+        // In a file that imports only torch, `.numpy()` makes numpy arrays,
+        // so a method that torch reads in another way stays unknown.
+        let only_torch = r#"import torch
+from jaxtyping import Float
+from torch import Tensor
+
+
+def convert(x: Float[Tensor, "n 3"]):
+    arr = x.numpy()
+    rep = arr.repeat(2, 1)
+    total = arr.sum(1, keepdims=True)
+    return rep, total
+"#;
+        let analysis = analyze(only_torch);
+        assert!(analysis.errors.is_empty(), "{:?}", analysis.errors);
+        let found = |name: &str| analysis.scopes.iter().find_map(|scope| scope.shapes.get(name)).cloned();
+        assert_eq!(found("arr"), Some(shape(&["n", "3"])));
+        assert_eq!(found("rep"), None);
+        assert_eq!(found("total"), Some(shape(&["n", "1"])));
     }
 }

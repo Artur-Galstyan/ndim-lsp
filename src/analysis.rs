@@ -566,6 +566,8 @@ struct ShapeCtx<'a> {
     module_holders: std::cell::OnceCell<HashSet<String>>,
     /// The fields that one class writes more than once (`instance_field_value`).
     rewritten_fields: std::cell::OnceCell<HashSet<String>>,
+    /// Whether the text has `.numpy(` (`shape_of_known_method`).
+    converts_to_numpy: std::cell::OnceCell<bool>,
     /// Names assigned an integer literal so far, to try them as constant dims.
     int_names: HashSet<String>,
     /// Per scope owner (a node id) and name: the integer the name stands for.
@@ -3461,6 +3463,7 @@ fn apply_method_call_for_backend(
     receiver: &str,
     args: &[CallArgument],
     import_map: &HashMap<String, ImportPath>,
+    backend: FileBackend,
     shapes: &dyn ShapeLookup,
 ) -> Result<Option<Vec<String>>, String> {
     // `ndarray.sort()` sorts in place and returns `None`, a torch tensor gives
@@ -3469,7 +3472,7 @@ fn apply_method_call_for_backend(
         return Ok(None);
     }
     if let Some(torch) = torch_method_reading(known) {
-        return apply_method_readings(&torch, known, receiver, args, import_map, shapes);
+        return apply_method_readings(&torch, known, receiver, args, backend, shapes);
     }
     if !matches!(known, KnownFunction::Transpose) {
         return apply_method_call(known, receiver, args, shapes);
@@ -3487,7 +3490,7 @@ fn apply_method_call_for_backend(
     if positional_count != 2 {
         return apply_method_call(known, receiver, args, shapes);
     }
-    match file_backend(import_map) {
+    match backend {
         FileBackend::Torch => apply_method_call(&KnownFunction::SwapAxes, receiver, args, shapes),
         FileBackend::NumpyLike => apply_method_call(known, receiver, args, shapes),
         FileBackend::Unknown => {
@@ -3509,10 +3512,10 @@ fn apply_method_readings(
     known: &KnownFunction,
     receiver: &str,
     args: &[CallArgument],
-    import_map: &HashMap<String, ImportPath>,
+    backend: FileBackend,
     shapes: &dyn ShapeLookup,
 ) -> Result<Option<Vec<String>>, String> {
-    match file_backend(import_map) {
+    match backend {
         FileBackend::Torch => apply_method_call(torch, receiver, args, shapes),
         FileBackend::NumpyLike => apply_method_call(known, receiver, args, shapes),
         FileBackend::Unknown => {
@@ -3546,7 +3549,13 @@ fn shape_of_known_method(
     if ctx.infers_from_dim_name(&known, args_node, &args, scope_idx) {
         return None;
     }
-    let result = apply_method_call_for_backend(&known, receiver, &args, ctx.imports.file(), &ctx.scope_shapes(scope_idx));
+    // `.numpy()` makes numpy arrays in a file that imports only torch.
+    let backend = match file_backend(ctx.imports.file()) {
+        FileBackend::Torch if *ctx.converts_to_numpy.get_or_init(|| ctx.text.contains(".numpy(")) => FileBackend::Unknown,
+        backend => backend,
+    };
+    let result =
+        apply_method_call_for_backend(&known, receiver, &args, ctx.imports.file(), backend, &ctx.scope_shapes(scope_idx));
     let shape = ctx.check(result, variable, args_node.range())??;
     Some(ctx.with_free_argument_dims(shape, &args, args_node.start_byte()))
 }
@@ -4620,7 +4629,9 @@ fn with_size_names(
         (KnownFunction::Zeros | KnownFunction::Ones | KnownFunction::Full | KnownFunction::Empty, false) => {
             positional.first().copied().filter(|&i| i == 0)
         }
-        (KnownFunction::TorchSizeConstructor, false) | (KnownFunction::NewSizeConstructor, true) => only(0),
+        (KnownFunction::TorchSizeConstructor | KnownFunction::Randperm, false) | (KnownFunction::NewSizeConstructor, true) => {
+            only(0)
+        }
         (KnownFunction::Sampler { at, spread: false, .. }, false) => positional.get(*at).copied(),
         (KnownFunction::Reshape | KnownFunction::BroadcastTo, false) => only(1),
         (KnownFunction::Reshape | KnownFunction::BroadcastTo, true) => only(0),
@@ -6163,6 +6174,7 @@ fn with_propagation<T>(
         lambda_names: Default::default(),
         module_holders: Default::default(),
         rewritten_fields: Default::default(),
+        converts_to_numpy: Default::default(),
         int_names: HashSet::new(),
         int_consts: Default::default(),
         call_time: Vec::new(),

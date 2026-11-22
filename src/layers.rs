@@ -210,16 +210,10 @@ fn classify_layer_text(call: &ResolvedCallSignature) -> Option<LayerKind> {
         "AdaptiveMaxPool1d" | "AdaptiveMaxPool2d" | "AdaptiveMaxPool3d" | "AdaptiveAvgPool1d"
         | "AdaptiveAvgPool2d" | "AdaptiveAvgPool3d" => {
             let spatial_rank = pool_spatial_rank(owner)?;
-            let mut output_size = call.bindings.get("output_size")?.clone();
-            // `(1, 1)`: one integer for each spatial dim is that integer.
+            let output_size = call.bindings.get("output_size")?.clone();
+            // A sequence holds one integer or `None` for each spatial dim.
             if is_sequence(&output_size) {
-                let inner = output_size.get(1..output_size.len() - 1)?.trim().trim_end_matches(',');
-                let items: Vec<&str> = split_top_level(inner).into_iter().map(str::trim).collect();
-                let first = *items.first()?;
-                let one = items.len() == spatial_rank
-                    && first.parse::<u64>().is_ok()
-                    && items.iter().all(|item| *item == first);
-                output_size = one.then(|| first.to_string())?;
+                adaptive_sizes(&output_size, spatial_rank)?;
             }
             Some(LayerKind::AdaptivePool {
                 name: owner.to_string(),
@@ -1389,6 +1383,35 @@ pub(crate) fn string_text(value: &str) -> Option<&str> {
         .find_map(|quote| value.strip_prefix(*quote)?.strip_suffix(*quote))
 }
 
+/// The items of an adaptive pool size `(5, None)`: an integer or `None` for
+/// each of `spatial_rank` dims.
+fn adaptive_sizes(output_size: &str, spatial_rank: usize) -> Option<Vec<&str>> {
+    let inner = output_size.get(1..output_size.len().checked_sub(1)?)?.trim().trim_end_matches(',');
+    let items: Vec<&str> = split_top_level(inner).into_iter().map(str::trim).collect();
+    let valid = items.len() == spatial_rank && items.iter().all(|item| *item == "None" || item.parse::<u64>().is_ok());
+    valid.then_some(items)
+}
+
+/// The shape of an adaptive pool of `input_shape` to `output_size`, one size
+/// for all spatial dims or a sequence where `None` keeps the input dim.
+pub(crate) fn adaptive_pool_shape(input_shape: &[String], spatial_rank: usize, output_size: &str) -> Option<Vec<String>> {
+    let output_size = output_size.trim();
+    let start = input_shape.len().checked_sub(spatial_rank)?;
+    let mut output_shape = input_shape.to_vec();
+    if is_sequence(output_size) {
+        for (dim, size) in output_shape[start..].iter_mut().zip(adaptive_sizes(output_size, spatial_rank)?) {
+            if size != "None" {
+                *dim = size.to_string();
+            }
+        }
+    } else if output_size != "None" {
+        for dim in &mut output_shape[start..] {
+            dim.clone_from(&output_size.to_string());
+        }
+    }
+    Some(output_shape)
+}
+
 /// Whether the text of a size argument is a tuple or a list.
 fn is_sequence(value: &str) -> bool {
     value.starts_with(['(', '['])
@@ -2217,12 +2240,7 @@ fn apply_layer_rule(
             output_size,
         } => {
             check_min_rank(name, layer, input, input_shape.len(), spatial_rank + 1)?;
-            let mut output_shape = input_shape.to_vec();
-            let start = input_shape.len() - spatial_rank;
-            for dim in &mut output_shape[start..] {
-                dim.clone_from(output_size);
-            }
-            Ok(Some(output_shape))
+            Ok(adaptive_pool_shape(input_shape, *spatial_rank, output_size))
         }
         // Index lookup: appends the embedding dim to the (integer) input shape.
         LayerKind::Embedding { embedding_size } => {
