@@ -338,16 +338,18 @@ pub fn extract_jaxtyping_shapes(node: Node, text: &str) -> Result<Vec<FunctionSh
         tree_sitter::Point::new(row, column)
     }
 
-    fn shape_dims(node: Node, text: &str) -> Result<Vec<(String, tree_sitter::Range)>, String> {
+    /// The dims of a shape string. `None` when the node is no plain string. A
+    /// string with only whitespace is a scalar: no dims.
+    fn shape_dims(node: Node, text: &str) -> Result<Option<Vec<(String, tree_sitter::Range)>>, String> {
         let raw = node_text(node, text)?;
         let trimmed = raw.trim();
         let trim_start = raw.len() - raw.trim_start().len();
         let Some(quote_start) = trimmed.find(['"', '\'']) else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         let prefix = trimmed[..quote_start].to_ascii_lowercase();
         if prefix.chars().any(|c| c != 'r' && c != 'u') {
-            return Ok(Vec::new());
+            return Ok(None);
         }
 
         let quoted = &trimmed[quote_start..];
@@ -361,11 +363,11 @@ pub fn extract_jaxtyping_shapes(node: Node, text: &str) -> Result<Vec<FunctionSh
         } else if quoted.starts_with(quote) && quoted.ends_with(quote) {
             1
         } else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         // A lone quote in broken text passes both the opening and closing checks.
         if quoted.len() < quote_len * 2 {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let unquoted = &quoted[quote_len..quoted.len() - quote_len];
         let base_byte = node.start_byte() + trim_start + quote_start + quote_len;
@@ -385,7 +387,7 @@ pub fn extract_jaxtyping_shapes(node: Node, text: &str) -> Result<Vec<FunctionSh
             spans.push((start, unquoted.len()));
         }
 
-        Ok(spans
+        Ok(Some(spans
             .into_iter()
             .map(|(start, end)| {
                 let start_byte = base_byte + start;
@@ -400,7 +402,7 @@ pub fn extract_jaxtyping_shapes(node: Node, text: &str) -> Result<Vec<FunctionSh
                     },
                 )
             })
-            .collect())
+            .collect()))
     }
 
     fn visit(
@@ -450,10 +452,9 @@ pub fn extract_jaxtyping_shapes(node: Node, text: &str) -> Result<Vec<FunctionSh
                     let Some(shape_node) = find_string_literal(type_node) else {
                         continue;
                     };
-                    let parsed_dims = shape_dims(shape_node, text)?;
-                    if parsed_dims.is_empty() {
+                    let Some(parsed_dims) = shape_dims(shape_node, text)? else {
                         continue;
-                    }
+                    };
                     let Some(name) = first_identifier(parameter, text)? else {
                         continue;
                     };
@@ -474,18 +475,16 @@ pub fn extract_jaxtyping_shapes(node: Node, text: &str) -> Result<Vec<FunctionSh
             if let Some(ret_type) = node.child_by_field_name("return_type")
                 && contains_array_type(ret_type, text)?
                 && let Some(shape_node) = find_string_literal(ret_type)
+                && let Some(parsed_dims) = shape_dims(shape_node, text)?
             {
-                let parsed_dims = shape_dims(shape_node, text)?;
-                if !parsed_dims.is_empty() {
-                    return_shape = Some(parsed_dims.iter().map(|(value, _)| bounded_dim(value.clone())).collect());
-                    for (axis, (value, range)) in parsed_dims.into_iter().enumerate() {
-                        dimension_sites.push(ShapeDimensionSite {
-                            binding: None,
-                            axis,
-                            value,
-                            range,
-                        });
-                    }
+                return_shape = Some(parsed_dims.iter().map(|(value, _)| bounded_dim(value.clone())).collect());
+                for (axis, (value, range)) in parsed_dims.into_iter().enumerate() {
+                    dimension_sites.push(ShapeDimensionSite {
+                        binding: None,
+                        axis,
+                        value,
+                        range,
+                    });
                 }
             }
 
@@ -522,21 +521,19 @@ pub fn extract_jaxtyping_shapes(node: Node, text: &str) -> Result<Vec<FunctionSh
             && contains_array_type(type_node, text)?
             && let Some(shape_node) = find_string_literal(type_node)
             && (current_scope_idx == 0 || !directly_in_class(node))
+            && let Some(parsed_dims) = shape_dims(shape_node, text)?
         {
-            let parsed_dims = shape_dims(shape_node, text)?;
-            if !parsed_dims.is_empty() {
-                let name = node_text(left_node, text)?;
-                let dims = parsed_dims.iter().map(|(value, _)| bounded_dim(value.clone())).collect();
-                for (axis, (value, range)) in parsed_dims.into_iter().enumerate() {
-                    scopes[child_scope_idx].dimension_sites.push(ShapeDimensionSite {
-                        binding: Some(name.clone()),
-                        axis,
-                        value,
-                        range,
-                    });
-                }
-                scopes[child_scope_idx].shapes.insert(name, dims);
+            let name = node_text(left_node, text)?;
+            let dims = parsed_dims.iter().map(|(value, _)| bounded_dim(value.clone())).collect();
+            for (axis, (value, range)) in parsed_dims.into_iter().enumerate() {
+                scopes[child_scope_idx].dimension_sites.push(ShapeDimensionSite {
+                    binding: Some(name.clone()),
+                    axis,
+                    value,
+                    range,
+                });
             }
+            scopes[child_scope_idx].shapes.insert(name, dims);
         }
 
         for i in 0..node.named_child_count() {
@@ -2847,13 +2844,14 @@ def f(x) -> Float[Array, \"batch\"]:
     }
 
     #[test]
-    fn test_empty_shape_string_is_skipped() {
-        let code = "def f(x: Float[Array, \"\"]): pass";
+    fn test_empty_shape_string_is_a_scalar() {
+        let code = "def f(x: Float[Array, \"\"], y: Float[Array, \" \"]): pass";
         let tree = parse(code);
 
         let scopes = extract_jaxtyping_shapes(tree.root_node(), code).unwrap();
 
-        assert!(scope_by_name(&scopes, "f").shapes.is_empty());
+        assert_eq!(scope_by_name(&scopes, "f").shapes.get("x"), Some(&Vec::new()));
+        assert_eq!(scope_by_name(&scopes, "f").shapes.get("y"), Some(&Vec::new()));
     }
 
     #[test]

@@ -1305,15 +1305,24 @@ impl<'a> ShapeCtx<'a> {
                     .descendant_for_byte_range(module.class.0, module.class.1.min(self.text.len()))
                     .and_then(|class| class.child_by_field_name("body")),
             };
+            let mut class = holder;
+            while let Some(node) = class.filter(|node| node.kind() != "class_definition") {
+                class = node.parent();
+            }
             for node in holder.iter().flat_map(|holder| holder.named_children(&mut holder.walk()).collect::<Vec<_>>()) {
                 let node = if node.kind() == "expression_statement" { node.named_child(0).unwrap_or(node) } else { node };
                 let name = node.child_by_field_name("name").or_else(|| node.child_by_field_name("left")).and_then(text);
-                let value = node.child_by_field_name("value").or_else(|| node.child_by_field_name("right")).and_then(text);
+                let value_node = node.child_by_field_name("value").or_else(|| node.child_by_field_name("right"));
+                // A module constant that stands before the class: `vocab: int = VOCAB`.
+                let value = value_node.and_then(|value| match value.kind() {
+                    "identifier" => self.class_body_constant(class?, text(value)?),
+                    _ => text(value).map(str::to_string),
+                });
                 if let (Some(name), Some(value)) = (name, value)
                     && value.parse::<u64>().is_ok()
                     && params.iter().any(|param| param == name)
                 {
-                    given.entry(name.to_string()).or_insert_with(|| value.to_string());
+                    given.entry(name.to_string()).or_insert(value);
                 }
             }
         }
@@ -2606,7 +2615,7 @@ fn is_scalar_expr(
                 ["math" | "numpy" | "torch", "pi" | "e" | "inf" | "nan"]
                     | ["jax", "numpy", "pi" | "e" | "inf" | "nan"]
                     | ["math", "tau"]
-            )
+            ) || ctx.is_int_config_read(node)
         }
         "subscript" => {
             let index = node.named_child(1).filter(|_| node.named_child_count() == 2);

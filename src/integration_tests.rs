@@ -390,8 +390,9 @@ mod analyze_layer_shapes_tests {
 
         let analysis = analyze_layer_shapes(tree.root_node(), code, &roots, read, 5, None).unwrap();
 
-        assert!(analysis.errors.is_empty());
-        assert!(!has_shape(&analysis, "x"));
+        // `Float[Array, ""]` is rank 0, and equinox refuses it.
+        assert_eq!(analysis.errors.len(), 1, "{:?}", analysis.errors);
+        assert!(has_shape(&analysis, "x"));
         assert!(!has_shape(&analysis, "y"));
     }
 
@@ -11433,8 +11434,7 @@ mod bmm_and_cross_entropy_tests {
                 "{HEADER}def f(logits: Float[Array, \"n c\"], y: {target}):\n    loss = F.cross_entropy(logits, y)\n"
             );
             let analysis = analyze(&code);
-            let expected = usize::from(!target.ends_with("\"\"]"));
-            assert_eq!(analysis.errors.len(), expected, "{target}: {:?}", analysis.errors);
+            assert_eq!(analysis.errors.len(), 1, "{target}: {:?}", analysis.errors);
             assert_eq!(find_shape(&analysis, "loss"), None);
         }
     }
@@ -17147,6 +17147,136 @@ def pads(img: Float[np.ndarray, "h w"], k: Float[np.ndarray, "a b"]):
         // A pad width from a name that is not a proven dim gives no shape.
         let local = "import numpy as np\nfrom jaxtyping import Float\n\ndef f(x: Float[np.ndarray, \"n 4\"], cfg):\n    n = cfg.n\n    y = np.pad(x, ((n, n), (0, 0)))\n    return y\n";
         assert_eq!(probe(local, "y"), (None, 0));
+    }
+
+    /// Sizes that a declaration gives: a field of the module, a constant
+    /// default, an `int` field of a config instance, and a scalar annotation.
+    /// Each shape is the shape of the real library.
+    #[test]
+    fn declared_sizes() {
+        let source = r#"from dataclasses import dataclass
+
+import flax.linen as nn
+import jax.numpy as jnp
+import torch
+import torch.nn as tnn
+from jaxtyping import Array, Float, Int, PRNGKeyArray
+from torch import Tensor
+
+D = 64
+W = 16
+
+
+@dataclass
+class Cfg:
+    n: int = 64
+    v: int = 101
+
+
+@dataclass
+class Tuned:
+    m: int = 8
+
+
+def tweak(c: Tuned):
+    c.m = 4
+
+
+class Bias(nn.Module):
+    features: int = 8
+
+    @nn.compact
+    def __call__(self, x):
+        scale = self.param("scale", nn.initializers.ones, (1, self.features))
+        return x * scale
+
+
+class FF(nn.Module):
+    d_model: int = D
+    width: int = W
+
+    @nn.compact
+    def __call__(self, x):
+        return nn.Dense(self.d_model)(x)
+
+
+class Wide(nn.Module):
+    width: int = W
+
+    @nn.compact
+    def __call__(self, x):
+        return nn.Dense(self.width)(x)
+
+
+W = 32
+
+
+def other(x: Float[Array, "batch features"]):
+    return x
+
+
+def flax_fields(key: PRNGKeyArray, x: Float[Array, "batch 8"], z: Float[Array, "batch 64"]):
+    mod = Bias()
+    y_bias = mod.apply(mod.init(key, x), x)
+    ff = FF()
+    y_const = ff.apply(ff.init(key, z), z)
+    wide = Wide()
+    y_late = wide.apply(wide.init(key, z), z)
+    return y_bias
+
+
+class Attn(tnn.Module):
+    def __init__(self, cfg: Cfg = Cfg()):
+        super().__init__()
+        self.cfg = cfg
+        self.qkv = tnn.Linear(cfg.n, 3 * cfg.n)
+
+    def forward(self, x: Float[Tensor, "B T 64"], idx: Int[Tensor, "B T"]):
+        p_cfg = self.qkv(x)
+        p_mod = idx % self.cfg.v
+        return p_cfg
+
+
+class Plain(tnn.Module):
+    def __init__(self, cfg: Tuned = Tuned()):
+        super().__init__()
+        self.lin = tnn.Linear(64, cfg.m)
+
+    def forward(self, x: Float[Tensor, "B 64"]):
+        p_written = self.lin(x)
+        return p_written
+
+
+def scalars(t: Float[Array, ""], s: Float[Array, " "], v: Float[Array, "8"]):
+    s_mul = t * v
+    s_add = t + 1.0
+    s_space = s * v
+    return s_mul
+"#;
+        let analysis = analyze(source);
+        assert!(analysis.errors.is_empty(), "{:?}", analysis.errors);
+        let found = |name: &str| {
+            let shape = analysis.scopes.iter().find_map(|scope| scope.shapes.get(name))?;
+            Some(shape.iter().map(|dim| dim.replace(FREE_DIM, "")).collect::<Vec<_>>())
+        };
+        for (name, want) in [
+            // `features` is a field here, not the symbol of `other`.
+            ("y_bias", Some(vec!["batch", "8"])),
+            ("y_const", Some(vec!["batch", "64"])),
+            // `W` changes after the class.
+            ("y_late", None),
+            // A caller can pass another `Cfg`, so the size stays a name.
+            ("p_cfg", Some(vec!["B", "T", "3 * cfg.n"])),
+            ("p_mod", Some(vec!["B", "T"])),
+            // `tweak` writes the field.
+            ("p_written", None),
+            ("s_mul", Some(vec!["8"])),
+            ("s_add", Some(vec![])),
+            ("s_space", Some(vec!["8"])),
+        ] {
+            let want: Option<Vec<String>> = want.map(|dims| dims.iter().map(|dim| dim.to_string()).collect());
+            assert_eq!(found(name), want, "{name}");
+        }
     }
 
     /// Each expected shape here is the shape that the real library gives

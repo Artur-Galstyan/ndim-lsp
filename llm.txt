@@ -1551,6 +1551,24 @@ Truth-driven gaps (2026-11-22, each shape checked by `oracle/check.py`):
 - Open: `self.<attr>` with one int write as a split size or axis (the
   design marks such a field free), `f(x, 0)` with an int argument, and
   `torch` reductions over `()` (they reduce all axes; the rule keeps them).
+- Declared sizes. `with_free_argument_dims` gives an alias of
+  `self.<attr>` (a field or a parameter of another method) the free mark
+  when the written dim is an annotation symbol: `self.features` is never
+  the `features` of another function. A field or `__init__` default that
+  is a name holds its integer when `class_body_constant` proves it: the
+  class body does not bind the name and every module write stands before
+  the class (`vocab: int = VOCAB`). `<param>.<field>` is a free dim
+  (`config_field_value`) when the parameter default is `Cls()` of a class
+  of this file with no base (`parameter_instance`, annotation absent or
+  `Cls`, no rebinding), the field is `field: int = <literal or proven
+  constant>`, and no statement writes the attribute (`attribute_writes`:
+  `self.<field>` counts only in the family of `Cls`; `setattr`/`__dict__`
+  refuse). It is never the default value: a caller can pass another
+  instance. `cfg.v` and `self.cfg.v` (one write `Cfg()` or such a
+  parameter) are scalars (`is_int_config_read`). A jaxtyping string of only
+  whitespace (`""`, `" "`) is rank 0; `"..."`, `"*b"` are not.
+- Open: a call site that leaves out `cfg` does not give the field default
+  (`callee_names` reads no dotted name), and `self.n = cfg.n` stays unproven.
 
 Test rule from the same audit: an expected shape in a test must come from the
 real library, not from the belief of the author. Eight tests asserted a wrong

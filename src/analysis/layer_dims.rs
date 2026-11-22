@@ -88,9 +88,13 @@ impl ShapeCtx<'_> {
                 if dim.contains(FREE_DIM) || !from_argument(&dim) {
                     return dim;
                 }
+                let attribute = dim.contains("self.");
                 let dim = normalize_dim(&dim, self.aliases, self.hierarchy, byte);
                 let written = self.dim_at(&dim, byte);
-                if written.contains(UNPROVEN_DIM) || dim.contains("self.") {
+                // An alias names a parameter or a field of the class, not a
+                // symbol of an annotation of the method that reads it.
+                let symbol = attribute && dim_symbols(&written).any(|word| self.is_annotation_symbol(word));
+                if written.contains(UNPROVEN_DIM) || dim.contains("self.") || symbol {
                     format!("{FREE_DIM}{dim}")
                 } else {
                     written
@@ -271,6 +275,7 @@ impl ShapeCtx<'_> {
         match word.strip_prefix("self.") {
             Some(attr) if !attr.contains('.') => self.attr_value(attr, at),
             None if !word.contains('.') => self.name_value(word, at),
+            None => self.config_field_value(word, at),
             _ => Value::Unproven,
         }
     }
@@ -328,6 +333,160 @@ impl ShapeCtx<'_> {
         (!self.class_body_binds(owner, name)
             && writes.iter().all(|write| write.end_byte() <= top.start_byte()))
         .then_some(value)
+    }
+
+    /// The integer that `name` holds in the body of `class`, which Python
+    /// reads where the class statement stands: the default of a field or of a
+    /// method parameter. `None` when the body binds the name.
+    pub(super) fn class_body_constant(&self, class: Node, name: &str) -> Option<String> {
+        let body = class.child_by_field_name("body")?;
+        let (mut values, mut bound) = (Vec::new(), false);
+        let unbound = collect_name_values(body, name, self.text, &mut values, &mut bound) && !bound;
+        unbound.then(|| self.constant_before(class, name)).flatten()
+    }
+
+    /// `<object>.<field>`: a size that the caller gives, when `object` is a
+    /// parameter whose default is an instance of a class of this file with an
+    /// `int` field `field` (`cfg: Cfg = Cfg()` and `cfg.n`).
+    fn config_field_value(&self, word: &str, at: Node) -> Value {
+        let Some((object, field)) = word.split_once('.').filter(|(_, field)| !field.contains('.')) else {
+            return Value::Unproven;
+        };
+        let (owner, _) = nearest_binding(at, object, self);
+        let held = owner.kind() == "function_definition"
+            && function_scope(owner, self).is_some_and(|idx| self.scopes[idx].all_params.iter().any(|p| p == object))
+            && self.parameter_instance(owner, object).is_some_and(|class| self.is_int_config_field(class, field));
+        if held { Value::Free(word.to_string()) } else { Value::Unproven }
+    }
+
+    /// Whether `node`, `<object>.<field>`, reads an `int` field of an instance
+    /// of a class of this file: `cfg.n` for a parameter `cfg: Cfg = Cfg()`, or
+    /// `self.cfg.n` when the one write of `self.cfg` is `Cfg()` or such a
+    /// parameter.
+    pub(super) fn is_int_config_read(&self, node: Node) -> bool {
+        let text = |node: Node| self.text.get(node.byte_range());
+        let instance = |name: Node| {
+            let (owner, _) = nearest_binding(name, text(name)?, self);
+            (owner.kind() == "function_definition").then(|| self.parameter_instance(owner, text(name)?)).flatten()
+        };
+        let (Some(object), Some(field)) =
+            (node.child_by_field_name("object"), node.child_by_field_name("attribute").and_then(text))
+        else {
+            return false;
+        };
+        let class = match object.kind() {
+            "identifier" => instance(object),
+            "attribute" if object.child_by_field_name("object").and_then(text) == Some("self") => {
+                let attr = object.child_by_field_name("attribute").and_then(text).unwrap_or_default();
+                let owner = self.hierarchy.class_at(object.start_byte());
+                let value = (self.attribute_writes(attr, owner) == 1)
+                    .then(|| self.self_field_value(attr, object.start_byte()))
+                    .flatten();
+                value.and_then(|value| match value.kind() {
+                    "identifier" => instance(value),
+                    "call" => {
+                        let class = value.child_by_field_name("function").filter(|f| f.kind() == "identifier");
+                        let empty = value.child_by_field_name("arguments").is_some_and(|a| a.named_child_count() == 0);
+                        class.and_then(text).filter(|_| empty).and_then(|class| self.hierarchy.class_named(class))
+                    }
+                    _ => None,
+                })
+            }
+            _ => None,
+        };
+        class.is_some_and(|class| self.is_int_config_field(class, field))
+    }
+
+    /// The class of this file whose instance parameter `name` of `function`
+    /// holds by default (`cfg: Cfg = Cfg()`), when the body never binds the
+    /// name again.
+    pub(super) fn parameter_instance(&self, function: Node, name: &str) -> Option<(usize, usize)> {
+        let parameter = parameter(function, name, self.text)?;
+        let default = parameter.child_by_field_name("value").filter(|value| value.kind() == "call")?;
+        let class = default.child_by_field_name("function").filter(|f| f.kind() == "identifier")?;
+        let class = self.text.get(class.byte_range())?;
+        let no_arguments = default.child_by_field_name("arguments").is_some_and(|a| a.named_child_count() == 0);
+        let annotation = parameter.child_by_field_name("type").and_then(|t| self.text.get(t.byte_range()));
+        let body = function.child_by_field_name("body")?;
+        let (mut values, mut bound) = (Vec::new(), false);
+        let rebound = !collect_name_values(body, name, self.text, &mut values, &mut bound) || bound;
+        (no_arguments && annotation.is_none_or(|a| a == class) && !rebound)
+            .then(|| self.hierarchy.class_named(class))
+            .flatten()
+    }
+
+    /// Whether `class`, with no base, declares `<field>: int` with an integer
+    /// literal or a proven constant as its default, and the file writes no
+    /// attribute named `field`.
+    pub(super) fn is_int_config_field(&self, class: (usize, usize), field: &str) -> bool {
+        let Some(mut node) = self.root.descendant_for_byte_range(class.0, class.1.min(self.text.len())) else {
+            return false;
+        };
+        while node.kind() != "class_definition" {
+            let Some(parent) = node.parent() else {
+                return false;
+            };
+            node = parent;
+        }
+        let Some(body) = node.child_by_field_name("body") else {
+            return false;
+        };
+        if node.child_by_field_name("superclasses").is_some_and(|bases| bases.named_child_count() > 0) {
+            return false;
+        }
+        let text = |node: Node| self.text.get(node.byte_range());
+        let declared = body.named_children(&mut body.walk()).any(|statement| {
+            statement.named_child(0).filter(|node| node.kind() == "assignment").is_some_and(|assignment| {
+                assignment.child_by_field_name("left").and_then(text) == Some(field)
+                    && assignment.child_by_field_name("type").and_then(text) == Some("int")
+                    && assignment.child_by_field_name("right").is_some_and(|value| match value.kind() {
+                        "integer" => true,
+                        "identifier" => text(value).and_then(|name| self.class_body_constant(node, name)).is_some(),
+                        _ => false,
+                    })
+            })
+        });
+        declared && self.attribute_writes(field, class) == 0
+    }
+
+    /// The number of statements of the file that can write the attribute
+    /// `field` of an instance of `class`: `self.<field>` in a class of its
+    /// family, or `<other>.<field>` anywhere. A dynamic write (`setattr`,
+    /// `__dict__`) counts as many.
+    pub(super) fn attribute_writes(&self, field: &str, class: (usize, usize)) -> usize {
+        let family = self.hierarchy.family(class);
+        if self.text.contains("setattr(") || self.text.contains("__dict__") {
+            return usize::MAX;
+        }
+        let mut count = 0;
+        let mut stack = vec![self.root];
+        while let Some(node) = stack.pop() {
+            let target = match node.kind() {
+                "assignment" | "augmented_assignment" | "for_statement" => node.child_by_field_name("left"),
+                "with_item" | "delete_statement" => Some(node),
+                _ => None,
+            };
+            if let Some(left) = target {
+                let mut inside = vec![left];
+                while let Some(target) = inside.pop() {
+                    let text = |node: Node| self.text.get(node.byte_range());
+                    let other_self = |object: Node| {
+                        text(object) == Some("self") && !family.contains(&self.hierarchy.class_at(object.start_byte()))
+                    };
+                    if target.kind() == "attribute"
+                        && target.child_by_field_name("attribute").and_then(text) == Some(field)
+                        && !target.child_by_field_name("object").is_some_and(other_self)
+                    {
+                        count += 1;
+                    }
+                    if !matches!(target.kind(), "call" | "subscript") {
+                        inside.extend(target.named_children(&mut target.walk()));
+                    }
+                }
+            }
+            stack.extend(node.named_children(&mut node.walk()));
+        }
+        count
     }
 
     /// What `self.<attr>` holds when any class that the instance can be built
