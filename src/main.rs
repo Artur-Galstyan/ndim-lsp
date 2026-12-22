@@ -21,7 +21,7 @@ use tower_lsp::lsp_types::{
     PrepareRenameResponse, ReferenceParams, RenameOptions, RenameParams,
     TextDocumentPositionParams,
     OptionalVersionedTextDocumentIdentifier, Position, TextDocumentContentChangeEvent, PositionEncodingKind, Range, Registration,
-    ServerCapabilities, TextDocumentEdit, TextDocumentSyncCapability, TextDocumentSyncKind,
+    SaveOptions, ServerCapabilities, TextDocumentEdit, TextDocumentSyncCapability, TextDocumentSyncKind,
     TextDocumentSyncOptions, TextDocumentSyncSaveOptions, TextEdit, Url, WorkspaceEdit, WorkspaceFoldersServerCapabilities, WorkspaceServerCapabilities,
 };
 use tower_lsp::{Client, LanguageServer, LspService, Server};
@@ -220,8 +220,9 @@ pub struct DocState {
 enum Change {
     Stored(u64),
     Stale,
-    /// The message was dropped and the document is out of sync.
-    Unusable(u64),
+    /// The message was dropped and the document is out of sync. `first`: it
+    /// was in sync before.
+    Unusable { rev: u64, first: bool },
 }
 
 type Inflight = Mutex<HashMap<(Url, u64), watch::Receiver<Option<Option<CachedAnalysis>>>>>;
@@ -312,7 +313,9 @@ impl LanguageServer for Backend {
                     TextDocumentSyncOptions {
                         open_close: Some(true),
                         change: Some(TextDocumentSyncKind::INCREMENTAL),
-                        save: Some(TextDocumentSyncSaveOptions::Supported(true)),
+                        save: Some(TextDocumentSyncSaveOptions::SaveOptions(SaveOptions {
+                            include_text: Some(true),
+                        })),
                         ..Default::default()
                     },
                 )),
@@ -401,21 +404,29 @@ impl LanguageServer for Backend {
                 self.spawn_publish(uri, rev);
             }
             Change::Stale => {}
-            Change::Unusable(rev) => {
+            Change::Unusable { rev, first } => {
                 self.buffer_changed(&uri);
                 self.spawn_publish(uri, rev);
-                self.client
-                    .log_message(
-                        MessageType::WARNING,
-                        "change dropped: a range does not fit the stored text",
-                    )
-                    .await;
+                if first {
+                    self.client
+                        .log_message(
+                            MessageType::WARNING,
+                            "change dropped: a range does not fit the stored text",
+                        )
+                        .await;
+                }
             }
         }
     }
 
     async fn did_save(&self, params: DidSaveTextDocumentParams) {
-        if let Ok(path) = params.text_document.uri.to_file_path() {
+        let uri = params.text_document.uri;
+        if let Some(rev) = params.text.and_then(|text| self.resync(&uri, text)) {
+            self.buffer_changed(&uri);
+            self.spawn_publish(uri.clone(), rev);
+            self.refresh_inlay_hints();
+        }
+        if let Ok(path) = uri.to_file_path() {
             self.files_changed(&[path]);
         }
     }
@@ -808,6 +819,14 @@ impl Backend {
         rev
     }
 
+    /// The text of a save message is the editor's text: it repairs a document
+    /// that is out of sync.
+    fn resync(&self, uri: &Url, text: String) -> Option<u64> {
+        let mut docs = self.documents.write().unwrap();
+        let version = docs.get(uri).filter(|s| !s.doc.in_sync)?.doc.version;
+        Some(self.store(&mut docs, uri, text, version, Duration::ZERO))
+    }
+
     /// Apply a change message to the stored text, under the write lock.
     /// A stale version, or a range that does not fit, leaves the document as
     /// it was.
@@ -832,10 +851,10 @@ impl Backend {
             let Some(doc) = current else {
                 return Change::Stale;
             };
-            let text = doc.text.to_string();
+            let (text, first) = (doc.text.to_string(), doc.in_sync);
             let rev = self.store(&mut docs, uri, text, version, Duration::ZERO);
             docs.get_mut(uri).unwrap().doc.in_sync = false;
-            return Change::Unusable(rev);
+            return Change::Unusable { rev, first };
         };
         let debounce = docs.get(uri).map_or(DEBOUNCE, |s| s.pace.debounce());
         Change::Stored(self.store(&mut docs, uri, text, version, debounce))

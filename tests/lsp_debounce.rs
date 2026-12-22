@@ -28,6 +28,7 @@ struct Client {
     analyses: usize,
     /// The `debounce=` value of each `analysis:` log line.
     debounces: Vec<f64>,
+    dropped: usize,
     resp: Vec<Value>,
 }
 
@@ -92,6 +93,7 @@ impl Client {
             pubs: Vec::new(),
             analyses: 0,
             debounces: Vec::new(),
+            dropped: 0,
             resp: Vec::new(),
         };
         let id = c.send_request(
@@ -131,6 +133,7 @@ impl Client {
             }),
             Some("window/logMessage") => {
                 let message = v["params"]["message"].as_str().unwrap_or("");
+                self.dropped += usize::from(message.starts_with("change dropped"));
                 if message.starts_with("analysis: total=") {
                     self.analyses += 1;
                     let debounce = message.rsplit_once(" debounce=").map(|(_, d)| d);
@@ -591,4 +594,40 @@ fn unusable_range_marks_the_document_out_of_sync_until_a_full_text_change() {
     c.change_with(5, json!([incremental_edit(3, 23, 3, 27, "rows")]));
     c.wait_version(5);
     assert!(c.hint_text().contains("rows"));
+}
+
+#[test]
+fn an_empty_change_list_keeps_the_document_in_sync() {
+    let mut c = Client::start();
+    c.open();
+    c.change_with(2, json!([]));
+    c.wait_version(2);
+    c.change_with(3, json!([incremental_edit(3, 23, 3, 28, "rows")]));
+    c.wait_version(3);
+    let hints = c.hint_text();
+    assert!(hints.contains("rows, features"), "{hints}");
+    assert_eq!(c.dropped, 0);
+}
+
+#[test]
+fn the_text_of_a_save_repairs_a_document_that_is_out_of_sync() {
+    let mut c = Client::start();
+    c.open();
+    let bad = json!([incremental_edit(0, 0, 0, 0, "\u{1F600}"), incremental_edit(0, 1, 0, 1, "z")]);
+    c.change_with(2, bad.clone());
+    c.change_with(3, json!([incremental_edit(3, 23, 3, 28, "lost")]));
+    c.wait_version(3);
+    assert_eq!(c.hint_text(), "null");
+    assert_eq!(c.dropped, 1, "one message for each episode");
+    let save = |text: String| json!({"textDocument": {"uri": URI}, "text": text});
+    c.notify("textDocument/didSave", save(BASE.replace("batch", "cols")));
+    let hints = c.hint_text();
+    assert!(hints.contains("cols"), "{hints}");
+    c.change_with(4, json!([incremental_edit(3, 23, 3, 27, "rows")]));
+    c.wait_version(4);
+    assert!(c.hint_text().contains("rows"));
+    c.change_with(5, bad);
+    c.wait_version(5);
+    c.settle(100);
+    assert_eq!(c.dropped, 2);
 }

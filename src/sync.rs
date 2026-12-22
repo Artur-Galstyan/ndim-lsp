@@ -84,7 +84,7 @@ impl Pace {
 
 /// The text after `changes`, applied in order, or `None` if one cannot be
 /// applied: the caller then keeps the old text. A change without a range
-/// replaces the whole text; `current` is `None` for an unknown document.
+/// replaces the whole text, and an empty list changes nothing; `current` is `None` for an unknown document.
 /// A position past the end of a line or of the text means that end.
 pub fn apply_changes(
     current: Option<&str>,
@@ -95,9 +95,6 @@ pub fn apply_changes(
         Some(i) => (changes[i].text.clone(), &changes[i + 1..]),
         None => (current?.to_owned(), changes),
     };
-    if changes.is_empty() {
-        return None;
-    }
     for change in ranged {
         let range = change.range?;
         let lines = LineIndex::new(&text);
@@ -284,7 +281,13 @@ mod tests {
             Some("fresh")
         );
         assert_eq!(apply(None, &[edit(0, 0, 0, 0, "x")]), None);
-        assert_eq!(apply(Some("a"), &[]), None);
+    }
+
+    /// Zed sends an empty list. As a mismatch it would lose all later edits.
+    #[test]
+    fn an_empty_list_keeps_the_text() {
+        assert_eq!(apply(Some("a"), &[]).as_deref(), Some("a"));
+        assert_eq!(apply(None, &[]), None);
     }
 
     #[test]
