@@ -1804,6 +1804,19 @@ Truth-driven gaps (2026-11-22, each shape checked by `oracle/check.py`):
 - Open: `Encoder | None`, a string annotation, `tuple[Encoder, ...]`, and a
   subclass in another file, which the file does not show.
 
+- A dim of an array next to a constant of its name (2026-12-22). With `m = 4` in the
+  module, `x.shape[0]` of `x: "m 6"` is `m` and never 4, and the size `m` that
+  the code writes is 4. The two meet as text in an argument, so a dim that a
+  shape gives (`x.shape[i]`, `len(x)`, `k = x.shape[0]`, `x.shape + (3,)`, the
+  argument of a callee) gets `SHAPE_MARK` there when the scope has a constant of
+  that name (`shape_dim`, called only by `scalar_dim_expr` and `sequence_sum`).
+  The rule then reads the same mark in the shapes of the arguments
+  (`argument_shapes`), so `x.reshape(x.shape[0], -1)` still cancels, and
+  `jnp.repeat(x, m, axis=1)` is `[m, 24]`. `with_free_argument_dims` gives a value
+  only to names with no mark, and then removes the mark. New code that puts a
+  dim into the text of an argument must call `shape_dim`. `can_be_constant`, one
+  pass over the text, keeps this cheap.
+
 Test rule from the same audit: an expected shape in a test must come from the
 real library, not from the belief of the author. Eight tests asserted a wrong
 behavior as correct (`cumsum` without axis, `expand_as` to a wrong target,

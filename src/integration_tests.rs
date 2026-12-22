@@ -16886,6 +16886,159 @@ def run(params, x: Float[Array, "b t 8"]):
         assert_eq!(probe(&method, "r"), (None, 0));
     }
 
+    /// A dim of an array is not the constant of the module with its name. The
+    /// name itself, as a size, is the constant.
+    #[test]
+    fn a_dim_of_an_array_is_not_the_constant_of_its_name() {
+        let first = r#"import jax.numpy as jnp
+from jaxtyping import Array, Float
+
+m = 4
+
+
+def f(x: Float[Array, "m 6 2"]):
+    a = x.reshape(len(x), -1)
+    b = x.reshape(x.shape[0], -1)
+    k = x.shape[0]
+    c = x.reshape(k, -1)
+    d = jnp.zeros((x.shape[0], 3))
+    e = jnp.zeros((len(x), 3))
+    g = x.reshape(-1, 12)
+    p, q, r = x.shape
+    h = x.reshape(p, q * r)
+    i = x.reshape(p, -1)
+    return a
+"#;
+        let twelve: &[&str] = &["m", "12"];
+        assert_hints(first, &[
+            ("a", Some(twelve)),
+            ("b", Some(twelve)),
+            ("c", Some(twelve)),
+            ("d", Some(&["m", "3"])),
+            ("e", Some(&["m", "3"])),
+            ("g", Some(twelve)),
+            ("h", Some(twelve)),
+            ("i", Some(twelve)),
+        ]);
+        let forms = r#"import numpy as np
+import jax
+import jax.numpy as jnp
+import equinox as eqx
+from jaxtyping import Array, Float
+
+m = 4
+w = 2 * 3
+
+
+def make(x, n):
+    return jnp.zeros((x.shape[0], n))
+
+
+def typed(x: Float[Array, "a b"], n: int) -> Float[Array, "a n"]:
+    return jnp.zeros((x.shape[0], n))
+
+
+def shaped(x):
+    k = x.shape[0]
+    return x.reshape(k, -1)
+
+
+def f(x: Float[Array, "m 6 2"], y: Float[Array, "w 5"]):
+    a = x.reshape(len(x), -1)
+    k = x.shape[0]
+    b = x.reshape(k, -1)
+    c = jnp.zeros((x.shape[0], m))
+    d = jnp.zeros((m, 3))
+    e = jnp.zeros(k)
+    g = jnp.arange(k)
+    h = jnp.arange(0, k, 2)
+    i = jnp.arange(x.shape[0] - 1)
+    j = x[:k]
+    l = x[: x.shape[0]]
+    n = jnp.broadcast_to(x[:, 0], (x.shape[0], 2))
+    o = jnp.repeat(x, m, axis=1)
+    p = jnp.tile(x, (m, 1, 1))
+    q = jnp.repeat(x, k, axis=1)
+    r = jnp.zeros(x.shape + (3,))
+    s = jnp.zeros(x.shape[:1] + (3,))
+    t = jnp.roll(x, m, axis=0)
+    u = make(x, x.shape[0])
+    v = make(x, m)
+    z = typed(y, x.shape[0])
+    aa = typed(y, m)
+    ab = jnp.ones((y.shape[0], w))
+    ac = shaped(x)
+    ad = jax.random.normal(jax.random.PRNGKey(0), (x.shape[0], 3))
+    ae = np.random.normal(size=x.shape[0])
+    af = jnp.eye(x.shape[0])
+    ag = jnp.zeros((x.shape[0] * 2, 1)) + jnp.zeros((x.shape[0] * 2, 1))
+    ah = x.reshape(x.shape[0] * 6, 2)
+    ai = x + jnp.zeros((x.shape[0], 1, 1))
+    aj = jnp.argwhere(x, size=x.shape[0])
+    ak = jnp.full((x.shape[0], 2), m)
+    al = x.reshape(-1, 6 * 2)
+    am = jnp.linspace(0, 1, x.shape[0])
+    an = jnp.arange(m)
+    ao = jnp.concatenate([jnp.zeros((x.shape[0], 1)), jnp.ones((x.shape[0], m))], axis=1)
+    return a
+
+
+def layers(y: Float[Array, "w m"]):
+    key = jax.random.PRNGKey(0)
+    lin = eqx.nn.Linear(y.shape[1], 8, key=key)
+    a = jax.vmap(lin)(y)
+    lin2 = eqx.nn.Linear(8, y.shape[1], key=key)
+    b = jax.vmap(lin2)(a)
+    lin3 = eqx.nn.Linear(8, m, key=key)
+    c = jax.vmap(lin3)(a)
+    return a
+"#;
+        let analysis = analyze(forms);
+        assert!(analysis.errors.is_empty(), "{:?}", analysis.errors);
+        let wants: &[(u32, &[&str])] = &[
+            (24, &["m", "12"]),
+            (26, &["m", "12"]),
+            (27, &["m", "4"]),
+            (28, &["4", "3"]),
+            (29, &["m"]),
+            (30, &["m"]),
+            (31, &["ceil(m/2)"]),
+            (32, &["m-1"]),
+            (33, &["?", "6", "2"]),
+            (34, &["?", "6", "2"]),
+            (35, &["m", "2"]),
+            (36, &["m", "24", "2"]),
+            (37, &["m*4", "6", "2"]),
+            (38, &["m", "6*m", "2"]),
+            (39, &["m", "6", "2", "3"]),
+            (41, &["m", "6", "2"]),
+            (42, &["m", "m"]),
+            (43, &["m", "4"]),
+            (44, &["w", "m"]),
+            (45, &["w", "4"]),
+            (46, &["w", "6"]),
+            (47, &["m", "12"]),
+            (48, &["m", "3"]),
+            (49, &["m"]),
+            (50, &["m", "m"]),
+            (51, &["m*2", "1"]),
+            (52, &["m*6", "2"]),
+            (53, &["m", "6", "2"]),
+            (54, &["m", "3"]),
+            (55, &["m", "2"]),
+            (56, &["m", "12"]),
+            (57, &["m"]),
+            (58, &["4"]),
+            (59, &["m", "5"]),
+            (66, &["w", "8"]),
+            (70, &["w", "4"]),
+        ];
+        for (line, want) in wants {
+            let found = analysis.assignment_shapes.iter().rev().find(|hint| hint.line == *line).map(|hint| hint.shape.clone());
+            assert_eq!(found, Some(shape(want)), "{}", forms.lines().nth(*line as usize).unwrap_or_default());
+        }
+    }
+
     /// A value typed with a base class can be any subclass: the annotations of the
     /// method give the shape when every subclass of the file agrees. `run` calls
     /// each function with concrete modules, so `oracle/check.py` sees each line.

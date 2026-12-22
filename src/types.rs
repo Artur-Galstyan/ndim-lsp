@@ -15,6 +15,22 @@ pub trait ShapeLookup {
     }
 }
 
+/// `inner` with other shapes for the names in `fixed`.
+pub(crate) struct WithShapes<'a> {
+    pub(crate) inner: &'a dyn ShapeLookup,
+    pub(crate) fixed: HashMap<String, Vec<String>>,
+}
+
+impl ShapeLookup for WithShapes<'_> {
+    fn shape(&self, name: &str) -> Option<&Vec<String>> {
+        self.fixed.get(name).or_else(|| self.inner.shape(name))
+    }
+
+    fn tuple(&self, name: &str) -> Option<TupleItems> {
+        self.inner.tuple(name)
+    }
+}
+
 impl ShapeLookup for HashMap<String, Vec<String>> {
     fn shape(&self, name: &str) -> Option<&Vec<String>> {
         self.get(name)
@@ -32,6 +48,16 @@ pub(crate) const FREE_DIM: &str = "__free_";
 /// The free dim of an axis that keeps its place in the shape but has a size
 /// the file does not give. The reader sees `?`.
 pub(crate) const UNKNOWN_DIM: &str = "__free_?";
+
+/// Ends a name in the text of an argument that a shape gave (`x.shape[0]` of a
+/// dim `m`), when the scope also has a constant `m`: the dim is not the
+/// constant. No Python name holds this character, and the rules read it as a
+/// letter. `ShapeCtx::with_free_argument_dims` removes it.
+pub(crate) const SHAPE_MARK: char = '²';
+
+pub(crate) fn without_shape_mark(dim: String) -> String {
+    if dim.contains(SHAPE_MARK) { dim.replace(SHAPE_MARK, "") } else { dim }
+}
 
 /// The longest dim text that the analysis keeps. No dim of a real file comes
 /// near it. A longer dim is `UNKNOWN_DIM`, so that a chain of lines that doubles

@@ -18,7 +18,7 @@
 //!
 //! A slice writes its size in the same way (`ShapeCtx::slice_size`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
@@ -31,8 +31,8 @@ use crate::layers::{PADDING_NAME, UNPROVEN_DIM, map_layer_dims};
 use crate::known_functions::{infer_symbolic_minus_one, sequence_inner};
 use crate::python_ast::dim_symbols;
 use crate::types::{
-    CallArgument, FREE_DIM, LITERAL_DIM, LayerKind, MAX_DIM_TEXT, UNKNOWN_DIM, dims_canonically_equal, factor_text,
-    fold_integers, has_mark, is_free_dim, is_named_size, is_variadic_dim, literal_dim, literal_mark, min_form, offset_dim, split_top_level,
+    CallArgument, FREE_DIM, LITERAL_DIM, LayerKind, MAX_DIM_TEXT, SHAPE_MARK, UNKNOWN_DIM, dims_canonically_equal, factor_text,
+    fold_integers, has_mark, is_free_dim, is_named_size, is_variadic_dim, literal_dim, literal_mark, min_form, offset_dim, split_top_level, without_shape_mark,
 };
 
 enum Value {
@@ -54,6 +54,64 @@ impl ShapeCtx<'_> {
     /// when the file does not prove what it holds.
     pub(super) fn argument_value(&self, value: &str, byte: usize) -> Option<String> {
         Some(self.dim_at(value, byte)).filter(|written| written != UNPROVEN_DIM)
+    }
+
+    /// `dim`, which a shape gives to the expression at `at`, with `SHAPE_MARK` on
+    /// each name that is also a constant there.
+    pub(super) fn shape_dim(&self, dim: &str, at: Node) -> String {
+        if !dim_symbols(dim).any(|word| self.can_be_constant(word)) {
+            return dim.to_string();
+        }
+        let constant = |word: &str| {
+            (self.can_be_constant(word) && literal_constant(at, word, self).is_some()).then(|| format!("{word}{SHAPE_MARK}"))
+        };
+        replace_words(dim, &constant)
+    }
+
+    /// Whether a line of the file writes `name = <value>` with no call, string,
+    /// attribute, or sequence in the value. Each dim in an argument comes here,
+    /// so one pass over the text decides before the bindings of a scope.
+    fn can_be_constant(&self, name: &str) -> bool {
+        let names = self.constant_names.get_or_init(|| {
+            let is_word = |c: char| c.is_alphanumeric() || c == '_';
+            let mut names = HashSet::new();
+            for statement in self.text.lines().flat_map(|line| line.split('#').next().unwrap_or("").split(';')) {
+                let Some((target, value)) = statement.split_once('=') else { continue };
+                let call = value.match_indices('(').any(|(at, _)| value[..at].trim_end().ends_with(is_word));
+                if call || value.contains(['.', '[', '{', '"', '\'']) {
+                    continue;
+                }
+                names.extend(target.split(|c| !is_word(c)).filter(|word| !word.is_empty()).map(str::to_string));
+            }
+            names
+        });
+        names.contains(name)
+    }
+
+    /// The shapes that the call of `args` at `at` reads, where a dim has the name
+    /// of a constant that an argument also writes: in `jnp.repeat(x, m, axis=1)`
+    /// the dim `m` of `x` is not the constant (`shape_dim`).
+    pub(super) fn argument_shapes(
+        &self,
+        receiver: Option<&str>,
+        args: &[CallArgument],
+        scope_idx: usize,
+        at: Node,
+    ) -> HashMap<String, Vec<String>> {
+        let words = || {
+            args.iter().flat_map(|arg| match arg {
+                CallArgument::Positional { value } | CallArgument::Keyword { value, .. } => dim_symbols(value),
+            })
+        };
+        let written = |word: &str| {
+            word.ends_with(SHAPE_MARK)
+                || self.can_be_constant(word) && self.is_annotation_symbol(word) && literal_constant(at, word, self).is_some()
+        };
+        if !words().any(written) {
+            return HashMap::new();
+        }
+        let marked = |name: &str| self.resolve_shape(name, scope_idx).map(|shape| shape.iter().map(|dim| self.shape_dim(dim, at)).collect());
+        receiver.into_iter().chain(words()).filter_map(|name| Some((name.to_string(), marked(name)?))).collect()
     }
 
     /// `shape`, the result of a call, with the `FREE_DIM` mark on each dim that
@@ -83,6 +141,14 @@ impl ShapeCtx<'_> {
                     && values().flat_map(|v| dim_symbols(v)).any(|word| word == name)
             })
         };
+        // Next to the dim `m` of an array, the constant `m` in a dim such as
+        // `6*m` is its integer.
+        let of_shape: HashSet<String> =
+            shape.iter().flat_map(|dim| dim_symbols(dim)).filter_map(|word| word.strip_suffix(SHAPE_MARK)).map(str::to_string).collect();
+        let constant = |word: &str| {
+            let name = word.strip_prefix(FREE_DIM).filter(|name| of_shape.contains(*name))?;
+            self.constant_before(self.root.descendant_for_byte_range(byte, byte)?, name)
+        };
         shape
             .into_iter()
             .map(|dim| {
@@ -94,7 +160,11 @@ impl ShapeCtx<'_> {
                 }
                 let attribute = dim.contains("self.");
                 let dim = normalize_dim(&dim, self.aliases, self.hierarchy, byte);
-                let written = self.dim_at(&dim, byte);
+                let mut written = self.dim_at(&dim, byte);
+                if !of_shape.is_empty() {
+                    written = replace_words(&written, &constant);
+                    written = fold_integers(&written).map_or(written, |value| value.to_string());
+                }
                 // An alias names a parameter or a field of the class, not a
                 // symbol of an annotation of the method that reads it.
                 let symbol = attribute && dim_symbols(&written).any(|word| self.is_annotation_symbol(word));
@@ -104,6 +174,7 @@ impl ShapeCtx<'_> {
                     written
                 }
             })
+            .map(without_shape_mark)
             .collect()
     }
 
@@ -337,6 +408,9 @@ impl ShapeCtx<'_> {
     }
 
     fn word_value(&self, word: &str, at: Node) -> Value {
+        if word.ends_with(SHAPE_MARK) {
+            return Value::Name(word.to_string());
+        }
         if let Some(name) = word.strip_prefix(FREE_DIM) {
             // The file may bind the marked text itself as a name. The probe
             // function takes marked dims of the caller as parameters.

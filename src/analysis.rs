@@ -570,6 +570,8 @@ struct ShapeCtx<'a> {
     tuple_names: std::cell::OnceCell<HashSet<String>>,
     /// The names that some line of the file assigns a lambda (`named_lambda`).
     lambda_names: std::cell::OnceCell<HashSet<String>>,
+    /// The names that can hold an integer constant (`can_be_constant`).
+    constant_names: std::cell::OnceCell<HashSet<String>>,
     /// The names that can hold a module of this file (`name_module`): a line
     /// assigns them `Class(...`, or a parameter has the annotation `Class`.
     module_holders: std::cell::OnceCell<HashSet<String>>,
@@ -761,7 +763,7 @@ fn normalize_shape(
 ) -> Vec<String> {
     shape
         .into_iter()
-        .map(|d| fold_literal_marks(bounded_dim(normalize_dim(&d, aliases, hierarchy, byte))))
+        .map(|d| fold_literal_marks(bounded_dim(normalize_dim(&without_shape_mark(d), aliases, hierarchy, byte))))
         .collect()
 }
 
@@ -836,6 +838,7 @@ impl<'a> ShapeCtx<'a> {
 
     /// Add `error` with the names its source reads (`ShapeError::reads`).
     fn push_error(&mut self, mut error: ShapeError) {
+        error.message = without_shape_mark(error.message);
         if let Some(node) = self.error_source(error.range) {
             let mut names = HashSet::new();
             insert_value_names(node, self.text, &mut names);
@@ -3774,8 +3777,10 @@ fn shape_of_known_method(
         return ctx.reshape_by_names(receiver, &args, args_node, scope_idx);
     }
     let backend = method_backend(ctx);
+    let fixed = ctx.argument_shapes(Some(receiver), &args, scope_idx, args_node);
+    let shapes = WithShapes { inner: &ctx.scope_shapes(scope_idx), fixed };
     let result =
-        apply_method_call_for_backend(&known, receiver, &args, ctx.imports.file(), backend, &ctx.scope_shapes(scope_idx));
+        apply_method_call_for_backend(&known, receiver, &args, ctx.imports.file(), backend, &shapes);
     let shape = ctx.check(result, variable, args_node.range())??;
     Some(ctx.with_free_argument_dims(shape, &args, args_node.start_byte()))
 }
@@ -4247,7 +4252,8 @@ fn shape_of_call(node: Node, ctx: &mut ShapeCtx) -> Option<Vec<String>> {
         if matches!(known, KnownFunction::Pad | KnownFunction::NumpyPad) && !pad_widths_proven(args_node, scope_idx, ctx) {
             return None;
         }
-        let result = apply_known_function(&known, &args, &ctx.scope_shapes(scope_idx));
+        let fixed = ctx.argument_shapes(None, &args, scope_idx, args_node);
+        let result = apply_known_function(&known, &args, &WithShapes { inner: &ctx.scope_shapes(scope_idx), fixed });
         return match result {
             Ok(Some(shape)) => Some(ctx.with_free_argument_dims(shape, &args, args_node.start_byte())),
             Ok(None) => None,
@@ -4621,16 +4627,16 @@ fn scalar_dim_expr(node: Node, scope_idx: usize, ctx: &ShapeCtx) -> Option<Strin
         "identifier" => ctx
             .scalar_dims
             .get(&(scope_idx, text.to_string()))
-            .cloned()
             .or_else(|| {
-                let value = ctx.call_defaults.get(&(scope_idx, text.to_string())).cloned()?;
+                let value = ctx.call_defaults.get(&(scope_idx, text.to_string()))?;
                 ctx.default_read.set(true);
                 Some(value)
             })
+            .map(|dim| ctx.shape_dim(dim, node))
             .or_else(|| integer_constant(node, text, ctx))
             .or_else(|| integer_parameter(node, text, ctx)),
         "parenthesized_expression" => scalar_dim_expr(node.named_child(0)?, scope_idx, ctx),
-        "subscript" | "call" => shape_index_dim(node, scope_idx, ctx),
+        "subscript" | "call" => shape_index_dim(node, scope_idx, ctx).map(|dim| ctx.shape_dim(&dim, node)),
         // `self.heads` is a name of a size, like in an argument on its own.
         "attribute" => {
             let plain = |field: &str| node.child_by_field_name(field).is_some_and(|n| n.kind() == "identifier");
@@ -4862,7 +4868,8 @@ fn sequence_sum(node: Node, scope_idx: usize, ctx: &mut ShapeCtx) -> Option<(boo
         }
         "attribute" if ctx.text.get(node.child_by_field_name("attribute")?.byte_range())? == "shape" => {
             let dims = shape_of_expression(node.child_by_field_name("object")?, ctx)?;
-            (!dims.iter().any(|dim| is_variadic_dim(dim))).then_some((false, dims))
+            let dims_of = |dim: &String| ctx.shape_dim(dim, node);
+            (!dims.iter().any(|dim| is_variadic_dim(dim))).then(|| (false, dims.iter().map(dims_of).collect()))
         }
         "binary_operator" => {
             let (left, right) = (node.child_by_field_name("left")?, node.child_by_field_name("right")?);
@@ -6602,6 +6609,7 @@ fn with_propagation<T>(
         annotation_symbols: Default::default(),
         tuple_names: Default::default(),
         lambda_names: Default::default(),
+        constant_names: Default::default(),
         module_holders: Default::default(),
         rewritten_fields: Default::default(),
         converts_to_numpy: Default::default(),
@@ -8263,7 +8271,9 @@ fn known_tuple_items(
     let raw_args = extract_call_arguments(args_node, ctx.text).ok()?;
     let args = resolve_call_args(raw_args, args_node, scope_idx, ctx)?;
     let torch = resolved.parts.first().is_some_and(|root| root == "torch");
-    crate::known_functions::tuple_outputs(known, &args, &ctx.scope_shapes(scope_idx), torch)
+    let clean = |shape: Vec<String>| shape.into_iter().map(without_shape_mark).collect();
+    let items = crate::known_functions::tuple_outputs(known, &args, &ctx.scope_shapes(scope_idx), torch)?;
+    Some(items.into_iter().map(|item| item.map(clean)).collect())
 }
 
 /// Collect the inner expression nodes from return_statement, yield, and
@@ -10434,6 +10444,9 @@ impl ShapeCtx<'_> {
     }
 
     fn int_argument(&self, value: &str, call_byte: usize) -> Option<String> {
+        if let Some(dim) = value.strip_suffix(SHAPE_MARK).filter(|dim| dim_symbols(dim).eq([*dim])) {
+            return Some(dim.to_string());
+        }
         if let Some(dim) = value.strip_prefix(FREE_DIM).filter(|dim| !has_mark(dim)) {
             return Some(dim.to_string());
         }
