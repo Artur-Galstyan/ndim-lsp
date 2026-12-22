@@ -9,6 +9,10 @@ use crate::layers::map_layer_dims;
 /// synthetic bindings without cloning the scope map (#43).
 pub trait ShapeLookup {
     fn shape(&self, name: &str) -> Option<&Vec<String>>;
+    /// The items of a name that holds a tuple.
+    fn tuple(&self, _name: &str) -> Option<TupleItems> {
+        None
+    }
 }
 
 impl ShapeLookup for HashMap<String, Vec<String>> {
@@ -1671,6 +1675,9 @@ pub struct ShapeDimensionSite {
     pub range: Range,
 }
 
+/// The shape of each item of a tuple. `None`: no array, or not known.
+pub type TupleItems = Vec<Option<Vec<String>>>;
+
 #[derive(Debug, PartialEq, Clone)]
 pub struct FunctionShapeScope {
     pub function_name: Option<String>,
@@ -1678,6 +1685,13 @@ pub struct FunctionShapeScope {
     pub end_byte: usize,
     pub shapes: HashMap<String, Vec<String>>,
     pub return_shape: Option<Vec<String>>,
+    /// The items of `-> tuple[Float[Array, "n"], int]`.
+    pub return_items: Option<TupleItems>,
+    /// The items of each parameter with such an annotation.
+    pub tuple_params: HashMap<String, TupleItems>,
+    /// The `int` parameters that the return annotation has as a dim and that
+    /// the body never binds again: the argument of a call is that dim.
+    pub size_params: Vec<String>,
     /// Parameter names with jaxtyping annotations, in declaration order.
     /// Used by cross-function shape propagation to match positional call
     /// arguments to declared parameter shapes.
@@ -1691,6 +1705,19 @@ pub struct FunctionShapeScope {
     /// declared position when annotated and un-annotated params are mixed.
     pub all_params: Vec<String>,
     pub dimension_sites: Vec<ShapeDimensionSite>,
+}
+
+impl FunctionShapeScope {
+    /// The dims of the return annotation and of the tuple parameters.
+    pub(crate) fn declared_dims(&self) -> impl Iterator<Item = &String> {
+        let tuples = self.return_items.iter().chain(self.tuple_params.values());
+        self.return_shape.iter().flatten().chain(tuples.flatten().flatten().flatten())
+    }
+
+    pub(crate) fn declared_dims_mut(&mut self) -> impl Iterator<Item = &mut String> {
+        let tuples = self.return_items.iter_mut().chain(self.tuple_params.values_mut());
+        self.return_shape.iter_mut().flatten().chain(tuples.flatten().flatten().flatten())
+    }
 }
 
 /// One record per (non-annotated) assignment that produced a shape, in the
@@ -1727,7 +1754,7 @@ impl LayerShapeAnalysis {
         }
         for scope in &mut self.scopes {
             scope.shapes.values_mut().flatten().for_each(clean);
-            scope.return_shape.iter_mut().flatten().for_each(clean);
+            scope.declared_dims_mut().for_each(clean);
             for site in &mut scope.dimension_sites {
                 clean(&mut site.value);
             }
@@ -1928,6 +1955,9 @@ mod scope_index_tests {
             end_byte,
             shapes: HashMap::new(),
             return_shape: None,
+            return_items: None,
+            tuple_params: HashMap::new(),
+            size_params: Vec::new(),
             param_order: Vec::new(),
             all_params: Vec::new(),
             dimension_sites: Vec::new(),

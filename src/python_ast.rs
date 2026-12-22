@@ -3,6 +3,7 @@ use std::sync::LazyLock;
 
 use tree_sitter::{Node, Query, QueryCursor, Range, StreamingIterator};
 
+use crate::analysis::{collect_name_values, has_int_annotation};
 use crate::imports::{ImportScopes, keeps_signature};
 use crate::types::*;
 
@@ -325,6 +326,118 @@ pub fn extract_jaxtyping_shapes(node: Node, text: &str) -> Result<Vec<FunctionSh
         Ok(false)
     }
 
+    /// What an annotation says about the arrays of a value.
+    enum Annotation<'t> {
+        /// No array in it.
+        Plain,
+        /// One array, with its shape string.
+        Array(Node<'t>),
+        /// `tuple[A, B]`: one entry for each item.
+        Tuple(Vec<Annotation<'t>>),
+        /// Arrays in any other form: `list[...]`, `tuple[A, ...]`, a union of two arrays.
+        Other(Vec<Annotation<'t>>),
+    }
+
+    impl<'t> Annotation<'t> {
+        fn read(node: Node<'t>, text: &str) -> Result<Self, String> {
+            let children = |node: Node<'t>| -> Vec<Node<'t>> {
+                node.named_children(&mut node.walk()).filter(|child| child.kind() != "comment").collect()
+            };
+            let read_all = |nodes: &[Node<'t>]| nodes.iter().map(|node| Self::read(*node, text)).collect::<Result<Vec<_>, _>>();
+            let (head, args) = match node.kind() {
+                "type" | "parenthesized_expression" => {
+                    return node.named_child(0).map_or(Ok(Self::Plain), |inner| Self::read(inner, text));
+                }
+                "union_type" | "binary_operator" => return Ok(Self::union(read_all(&children(node))?, text)),
+                "list" | "tuple" => return Ok(Self::other(read_all(&children(node))?)),
+                "generic_type" | "subscript" => {
+                    let mut parts = children(node);
+                    if parts.is_empty() {
+                        return Ok(Self::Plain);
+                    }
+                    let head = node_text(parts.remove(0), text)?;
+                    let args = if node.kind() == "subscript" { parts } else { parts.into_iter().flat_map(children).collect() };
+                    (head, args)
+                }
+                _ => return Ok(Self::Plain),
+            };
+            let is_ellipsis = |arg: &Node| text.get(arg.byte_range()) == Some("...");
+            match head.rsplit('.').next().unwrap_or_default().trim() {
+                "Optional" | "Union" => return Ok(Self::union(read_all(&args)?, text)),
+                "Annotated" | "Final" | "ClassVar" => return args.first().map_or(Ok(Self::Plain), |arg| Self::read(*arg, text)),
+                "tuple" | "Tuple" if !args.iter().any(is_ellipsis) => return Ok(Self::Tuple(read_all(&args)?)),
+                "tuple" | "Tuple" | "list" | "List" | "dict" | "Dict" | "Mapping" | "Callable" => {}
+                "NDArray" if contains_type_name(node, text, "Shape")? => {
+                    return Ok(find_string_literal(node).map_or(Self::Plain, Self::Array));
+                }
+                _ => {
+                    let shape = args.get(1).map(|arg| if arg.kind() == "type" { arg.named_child(0).unwrap_or(*arg) } else { *arg });
+                    if let Some(shape) = shape.filter(|shape| shape.kind() == "string")
+                        && find_string_literal(args[0]).is_none()
+                        && contains_array_type(node, text)?
+                    {
+                        return Ok(Self::Array(shape));
+                    }
+                }
+            }
+            Ok(Self::other(read_all(&args)?))
+        }
+
+        fn other(parts: Vec<Self>) -> Self {
+            if parts.iter().all(|part| matches!(part, Self::Plain)) { Self::Plain } else { Self::Other(parts) }
+        }
+
+        /// A union with one form that holds arrays has that form:
+        /// `Float[Array, "n"] | None`.
+        fn union(mut members: Vec<Self>, text: &str) -> Self {
+            members.retain(|member| !matches!(member, Self::Plain));
+            let shape = |member: &Self| match member {
+                Self::Array(shape) => text.get(shape.byte_range()).map(str::to_string),
+                _ => None,
+            };
+            let first = members.first().and_then(shape);
+            if members.len() == 1 || (first.is_some() && members.iter().all(|member| shape(member) == first)) {
+                return members.swap_remove(0);
+            }
+            Self::other(members)
+        }
+
+        /// The dims of each shape string, with their places.
+        fn sites(&self, binding: Option<&str>, text: &str, out: &mut Vec<ShapeDimensionSite>) -> Result<(), String> {
+            match self {
+                Self::Plain => {}
+                Self::Array(shape) => {
+                    for (axis, (value, range)) in shape_dims(*shape, text)?.into_iter().flatten().enumerate() {
+                        out.push(ShapeDimensionSite { binding: binding.map(str::to_string), axis, value, range });
+                    }
+                }
+                Self::Tuple(parts) | Self::Other(parts) => {
+                    for part in parts {
+                        part.sites(None, text, out)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn shape(&self, text: &str) -> Result<Option<Vec<String>>, String> {
+            let Self::Array(shape) = self else {
+                return Ok(None);
+            };
+            let dims = shape_dims(*shape, text)?;
+            Ok(dims.map(|dims| dims.into_iter().map(|(value, _)| bounded_dim(value)).collect()))
+        }
+
+        /// The items of a tuple with an array in it.
+        fn items(&self, text: &str) -> Result<Option<TupleItems>, String> {
+            let Self::Tuple(parts) = self else {
+                return Ok(None);
+            };
+            let items = parts.iter().map(|part| part.shape(text)).collect::<Result<TupleItems, _>>()?;
+            Ok(items.iter().any(Option::is_some).then_some(items))
+        }
+    }
+
     fn point_for_byte(node: Node, text: &str, byte: usize) -> tree_sitter::Point {
         // The string node already locates us in the file. Scan only its text,
         // including any newlines in triple-quoted annotations.
@@ -422,6 +535,7 @@ pub fn extract_jaxtyping_shapes(node: Node, text: &str) -> Result<Vec<FunctionSh
             let mut param_order = Vec::new();
             let mut all_params = Vec::new();
             let mut dimension_sites = Vec::new();
+            let mut tuple_params = HashMap::new();
             if let Some(parameters) = node.child_by_field_name("parameters") {
                 for i in 0..parameters.named_child_count() {
                     let Some(parameter) = parameters.named_child(i as u32) else {
@@ -433,7 +547,16 @@ pub fn extract_jaxtyping_shapes(node: Node, text: &str) -> Result<Vec<FunctionSh
                     let Some(type_node) = parameter.child_by_field_name("type") else {
                         continue;
                     };
-                    if !contains_array_type(type_node, text)? {
+                    let annotation = Annotation::read(type_node, text)?;
+                    let Some(name) = first_identifier(parameter, text)? else {
+                        continue;
+                    };
+                    // `*xs: Float[Array, "n"]` is a tuple of arrays.
+                    if parameter.named_child(0).is_some_and(|inner| inner.kind().ends_with("splat_pattern")) {
+                        annotation.sites(None, text, &mut dimension_sites)?;
+                        continue;
+                    }
+                    if matches!(annotation, Annotation::Plain) {
                         // Plain scalar-typed params (`decay: float = 0.9`)
                         // can never be array-shaped — seed them as rank-0
                         // ("scalar") so they broadcast correctly in binops
@@ -441,65 +564,51 @@ pub fn extract_jaxtyping_shapes(node: Node, text: &str) -> Result<Vec<FunctionSh
                         // going dark for lack of any shape info at all.
                         // Anything else non-array (str, a custom class,
                         // Optional[...], etc.) is left untouched.
-                        if let Ok(type_name) = type_node.utf8_text(text.as_bytes())
-                            && matches!(type_name, "int" | "float" | "bool" | "complex")
-                            && let Some(name) = first_identifier(parameter, text)?
-                        {
+                        if matches!(type_node.utf8_text(text.as_bytes()), Ok("int" | "float" | "bool" | "complex")) {
                             function_shapes.insert(name, Vec::new());
                         }
                         continue;
                     }
-                    let Some(shape_node) = find_string_literal(type_node) else {
-                        continue;
-                    };
-                    let Some(parsed_dims) = shape_dims(shape_node, text)? else {
-                        continue;
-                    };
-                    let Some(name) = first_identifier(parameter, text)? else {
-                        continue;
-                    };
-                    let dims = parsed_dims.iter().map(|(value, _)| bounded_dim(value.clone())).collect();
-                    for (axis, (value, range)) in parsed_dims.into_iter().enumerate() {
-                        dimension_sites.push(ShapeDimensionSite {
-                            binding: Some(name.clone()),
-                            axis,
-                            value,
-                            range,
-                        });
+                    annotation.sites(Some(&name), text, &mut dimension_sites)?;
+                    if let Some(shape) = annotation.shape(text)? {
+                        function_shapes.insert(name.clone(), shape);
+                        param_order.push(name);
+                    } else if let Some(items) = annotation.items(text)? {
+                        tuple_params.insert(name, items);
                     }
-                    function_shapes.insert(name.clone(), dims);
-                    param_order.push(name);
                 }
             }
-            let mut return_shape = None;
-            if let Some(ret_type) = node.child_by_field_name("return_type")
-                && contains_array_type(ret_type, text)?
-                && let Some(shape_node) = find_string_literal(ret_type)
-                && let Some(parsed_dims) = shape_dims(shape_node, text)?
-            {
-                return_shape = Some(parsed_dims.iter().map(|(value, _)| bounded_dim(value.clone())).collect());
-                for (axis, (value, range)) in parsed_dims.into_iter().enumerate() {
-                    dimension_sites.push(ShapeDimensionSite {
-                        binding: None,
-                        axis,
-                        value,
-                        range,
-                    });
-                }
-            }
-
+            let returned = node.child_by_field_name("return_type").map(|node| Annotation::read(node, text)).transpose()?;
+            let returned = returned.unwrap_or(Annotation::Plain);
+            returned.sites(None, text, &mut dimension_sites)?;
+            let (return_shape, return_items) = (returned.shape(text)?, returned.items(text)?);
 
             let new_idx = scopes.len();
-            scopes.push(FunctionShapeScope {
+            let mut scope = FunctionShapeScope {
                 function_name,
                 start_byte: node.start_byte(),
                 end_byte: node.end_byte(),
                 shapes: function_shapes,
                 return_shape,
+                return_items,
+                tuple_params,
+                size_params: Vec::new(),
                 param_order,
                 all_params,
                 dimension_sites,
-            });
+            };
+            if let Some(body) = node.child_by_field_name("body") {
+                let mut words: Vec<&str> = scope.declared_dims().flat_map(|dim| dim_symbols(dim)).collect();
+                words.sort_unstable();
+                words.dedup();
+                words.retain(|word| scope.shapes.get(*word).is_some_and(Vec::is_empty) && has_int_annotation(node, word, text));
+                words.retain(|word| {
+                    let (mut values, mut bound) = (Vec::new(), false);
+                    collect_name_values(body, word, text, &mut values, &mut bound) && !bound
+                });
+                scope.size_params = words.into_iter().map(str::to_string).collect();
+            }
+            scopes.push(scope);
             new_idx
         } else {
             current_scope_idx
@@ -518,22 +627,14 @@ pub fn extract_jaxtyping_shapes(node: Node, text: &str) -> Result<Vec<FunctionSh
             && let Some(type_node) = node.child_by_field_name("type")
             && let Some(left_node) = node.child_by_field_name("left")
             && left_node.kind() == "identifier"
-            && contains_array_type(type_node, text)?
-            && let Some(shape_node) = find_string_literal(type_node)
             && (current_scope_idx == 0 || !directly_in_class(node))
-            && let Some(parsed_dims) = shape_dims(shape_node, text)?
         {
+            let annotation = Annotation::read(type_node, text)?;
             let name = node_text(left_node, text)?;
-            let dims = parsed_dims.iter().map(|(value, _)| bounded_dim(value.clone())).collect();
-            for (axis, (value, range)) in parsed_dims.into_iter().enumerate() {
-                scopes[child_scope_idx].dimension_sites.push(ShapeDimensionSite {
-                    binding: Some(name.clone()),
-                    axis,
-                    value,
-                    range,
-                });
+            annotation.sites(Some(&name), text, &mut scopes[child_scope_idx].dimension_sites)?;
+            if let Some(shape) = annotation.shape(text)? {
+                scopes[child_scope_idx].shapes.insert(name, shape);
             }
-            scopes[child_scope_idx].shapes.insert(name, dims);
         }
 
         for i in 0..node.named_child_count() {
@@ -552,6 +653,9 @@ pub fn extract_jaxtyping_shapes(node: Node, text: &str) -> Result<Vec<FunctionSh
         end_byte: node.end_byte(),
         shapes: HashMap::new(),
         return_shape: None,
+        return_items: None,
+        tuple_params: HashMap::new(),
+        size_params: Vec::new(),
         param_order: Vec::new(),
         all_params: Vec::new(),
         dimension_sites: Vec::new(),
@@ -2812,7 +2916,7 @@ def f(x) -> Float[Array, \"batch\"]:
     }
 
     #[test]
-    fn test_annotated_varargs_are_extracted() {
+    fn test_annotated_varargs_are_no_array() {
         let code = "def f(*xs: Float[Array, \"batch features\"]): pass";
         let tree = parse(code);
 
@@ -2820,12 +2924,12 @@ def f(x) -> Float[Array, \"batch\"]:
 
         assert_eq!(
             scope_by_name(&scopes, "f").shapes.get("xs"),
-            Some(&shape(&["batch", "features"]))
+            None
         );
     }
 
     #[test]
-    fn test_annotated_kwargs_are_extracted() {
+    fn test_annotated_kwargs_are_no_array() {
         let code = "def f(**kwargs: Float[Array, \"batch features\"]): pass";
         let tree = parse(code);
 
@@ -2833,7 +2937,7 @@ def f(x) -> Float[Array, \"batch\"]:
 
         assert_eq!(
             scope_by_name(&scopes, "f").shapes.get("kwargs"),
-            Some(&shape(&["batch", "features"]))
+            None
         );
     }
 

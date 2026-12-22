@@ -1554,9 +1554,9 @@ mod additional_edge_case_tests {
         []
     );
     annotation_case!(
-        ann_list_wrapped_array_shape,
+        ann_list_of_arrays_is_no_array,
         "def f(x: list[Float[Array, \"b d\"]]): pass",
-        [("x", ["b", "d"])]
+        []
     );
     annotation_case!(
         ann_union_pipe_array_shape,
@@ -1624,14 +1624,14 @@ mod additional_edge_case_tests {
         [("cls", ["b", "d"])]
     );
     annotation_case!(
-        ann_tuple_wrapped_array_shape,
+        ann_tuple_with_an_array_is_no_array,
         "def f(x: tuple[Float[Array, \"b d\"], int]): pass",
-        [("x", ["b", "d"])]
+        []
     );
     annotation_case!(
-        ann_dict_wrapped_array_shape,
+        ann_dict_of_arrays_is_no_array,
         "def f(x: dict[str, Float[Array, \"b d\"]]): pass",
-        [("x", ["b", "d"])]
+        []
     );
     annotation_case!(
         ann_typing_optional_wrapped_array_shape,
@@ -1639,9 +1639,9 @@ mod additional_edge_case_tests {
         [("x", ["b", "d"])]
     );
     annotation_case!(
-        ann_union_uses_first_shape_string,
+        ann_union_of_two_shapes_is_no_array,
         "def f(x: Union[Float[Array, \"b d\"], Float[Array, \"b e\"]]): pass",
-        [("x", ["b", "d"])]
+        []
     );
     annotation_case!(
         ann_underscore_dimension_name,
@@ -16796,9 +16796,10 @@ def run(params, x: Float[Array, "b t 8"]):
         }
         // A local with the name of an annotation dim is not that dim.
         let local = format!("{head}def f(x: Float[np.ndarray, \"n 4\"], w: Float[np.ndarray, \"8 k\"], cfg):\n    n = cfg.n\n    c = x.reshape(n, -1)\n    y = c @ w\n    return y\n");
-        assert_eq!(probe(&local, "c"), (None, 0));
+        let unknown = || (Some(shape(&["n", "?"])), 0);
+        assert_eq!(probe(&local, "c"), unknown());
         let halved = local.replace("n = cfg.n", "n = x.shape[0] // 2");
-        assert_eq!(probe(&halved, "c"), (None, 0));
+        assert_eq!(probe(&halved, "c"), unknown());
         let same = local.replace("n = cfg.n", "n = x.shape[0]");
         assert_eq!(probe(&same, "c").0, Some(shape(&["n", "4"])));
     }
@@ -16870,9 +16871,10 @@ def run(params, x: Float[Array, "b t 8"]):
         assert_eq!(kinds, [ShapeErrorKind::Approximation]);
         // A parameter with the name of a dim is not the dim.
         let param = format!("{head}def f(x: Float[Array, \"n 4\"], w: Float[Array, \"8 k\"], n: int):\n    c = x.reshape(n, -1)\n    y = c @ w\n    return y\n");
-        assert_eq!(probe(&param, "c"), (None, 0));
+        let unknown = || (Some(shape(&["n", "?"])), 0);
+        assert_eq!(probe(&param, "c"), unknown());
         let named = param.replace("c = x.reshape(n, -1)", "size = (n, -1)\n    c = x.reshape(size)");
-        assert_eq!(probe(&named, "c"), (None, 0));
+        assert_eq!(probe(&named, "c"), unknown());
         // A decorator: the name of an argument is no transform, a function of the file can be one.
         let call = "def use(x: Float[Array, \"4\"]):\n    r = one(x)\n    return r\n";
         let one = "def one(x: Float[Array, \"d\"]) -> Float[Array, \"d\"]:\n    return x * 2\n\n";
@@ -17616,7 +17618,7 @@ def pairs(x: Float[Tensor, "b n"], m: Float[np.ndarray, "b n"]):
                     ("last", Some(&["b", "d"])),
                     ("named", None),
                     ("het", None),
-                    ("het0", None),
+                    ("het0", Some(&["b", "d"])),
                     ("direct", Some(&["d"])),
                     ("s", Some(&["b", "d"])),
                     ("k", Some(&["b", "d"])),
@@ -18460,5 +18462,566 @@ def convert(x: Float[Tensor, "n 3"]):
         assert_eq!(found("arr"), Some(shape(&["n", "3"])));
         assert_eq!(found("rep"), None);
         assert_eq!(found("total"), Some(shape(&["n", "1"])));
+    }
+
+    /// The names of `wants` have these shapes, and the file has no error.
+    fn shapes_are(source: &str, wants: &[(&str, Option<&[&str]>)]) {
+        let analysis = analyze(source);
+        assert!(analysis.errors.is_empty(), "{:?}", analysis.errors);
+        for (name, want) in wants {
+            let found = analysis.scopes.iter().find_map(|scope| scope.shapes.get(*name)).cloned();
+            assert_eq!(found, want.map(shape), "{name}");
+            let hinted = analysis.assignment_shapes.iter().any(|hint| hint.name == *name);
+            assert!(want.is_some() || !hinted, "{name} has a hint");
+        }
+    }
+
+    /// Each expected shape here is the shape that the real library gives
+    /// (`oracle/check.py` runs these sources). A container is never one array.
+    #[test]
+    fn tuple_annotations() {
+        let source = r#"from typing import Optional, Tuple
+
+import jax
+import jax.numpy as jnp
+from jaxtyping import Array, Float
+
+
+def helper(*sizes):
+    return tuple(jnp.zeros((sizes[0], k)) for k in sizes[1:])
+
+
+def pair(n: int) -> tuple[Float[Array, "n 2"], Float[Array, "n 3"]]:
+    return helper(n, 2, 3)
+
+
+def halved(n: int) -> tuple[Float[Array, "n 2"], Float[Array, "n 3"]]:
+    n = n // 2
+    return helper(n, 2, 3)
+
+
+def same(x: Float[Array, "b d"]) -> Tuple[Float[Array, "b d"], int, Float[Array, "b"]]:
+    items = [x, 1, x[:, 0]]
+    return tuple(items)
+
+
+def many(n: int) -> tuple[Float[Array, "n 2"], ...]:
+    return helper(n, 2, 2)
+
+
+def rows(n: int) -> list[Float[Array, "n 2"]]:
+    return list(helper(n, 2, 2))
+
+
+def table(n: int) -> dict[str, Float[Array, "n 2"]]:
+    return {"a": helper(n, 2)[0]}
+
+
+def filled(n: int) -> Float[Array, "n 3"]:
+    return helper(n, 3)[0]
+
+
+def product(n: int, m: int = 4) -> Float[Array, "n*m"]:
+    return jnp.zeros(n * m)
+
+
+def starred(*parts: Float[Array, "n 2"]):
+    held_parts = parts
+    return len(held_parts)
+
+
+def unannotated(n: int):
+    return jnp.zeros((n, 3))
+
+
+def carry(x: Float[Array, "b d"]):
+    p = (x, x)
+    return p
+
+
+def loss(batch: tuple[Float[Array, "b d"], Float[Array, "b k 2"]], scale: Optional[Float[Array, "d"]] = None) -> Float[Array, "k"]:
+    xs, ys = batch
+    first = batch[0]
+    last = batch[-1]
+    again = batch
+    again1 = again[1]
+    return ys.sum(axis=(0, 2))
+
+
+def use(m: Float[Array, "row 4"], q: Float[Array, "row 6 2"], cfg):
+    u, v = pair(5)
+    t = pair(5)
+    t1 = t[1]
+    direct = pair(7)[0]
+    count = m.shape[0]
+    w, _ = pair(count)
+    h, _ = halved(8)
+    o, _ = pair(count + 1)
+    e, one, f = same(m)
+    whole = same(m)
+    g = whole[2]
+    many_all = many(5)
+    many_one = many(5)[0]
+    listed = rows(5)
+    listed0 = rows(5)[0]
+    named = table(5)
+    full = filled(9)
+    free = unannotated(9)
+    flat = product(3)
+    held = carry(m)
+    batch = (m, q)
+    total = loss(batch)
+    if count > 100:
+        t = pair(6)
+    joined = t[0]
+    p = (m, m[0])
+    for _ in range(2):
+        first_only = p[1]
+        p = (m[0], m)
+    after = p[1]
+    return u
+
+
+use(jnp.zeros((3, 4)), jnp.zeros((3, 6, 2)), None)
+"#;
+        shapes_are(
+            source,
+            &[
+                ("u", Some(&["5", "2"])),
+                ("v", Some(&["5", "3"])),
+                ("t", None),
+                ("t1", Some(&["5", "3"])),
+                ("direct", Some(&["7", "2"])),
+                ("w", Some(&["row", "2"])),
+                // `halved` binds its parameter again, and `count + 1` is no name.
+                ("h", Some(&["?", "2"])),
+                ("o", Some(&["?", "2"])),
+                ("e", Some(&["row", "4"])),
+                ("one", None),
+                ("f", Some(&["row"])),
+                ("whole", None),
+                ("g", Some(&["row"])),
+                ("many_all", None),
+                ("many_one", None),
+                ("listed", None),
+                ("listed0", None),
+                ("named", None),
+                ("full", Some(&["9", "3"])),
+                ("free", Some(&["9", "3"])),
+                ("flat", Some(&["12"])),
+                ("held_parts", None),
+                ("held", None),
+                ("batch", None),
+                ("total", Some(&["6"])),
+                // The two branches give different items.
+                ("joined", None),
+                // The next iteration starts from the other order.
+                ("first_only", None),
+                ("after", None),
+                ("xs", Some(&["b", "d"])),
+                ("ys", Some(&["b", "k", "2"])),
+                ("first", Some(&["b", "d"])),
+                ("last", Some(&["b", "k", "2"])),
+                ("again1", Some(&["b", "k", "2"])),
+            ],
+        );
+        // The items of a tuple argument are checked, not the tuple.
+        let wrong = r#"import jax.numpy as jnp
+from jaxtyping import Array, Float
+
+
+def loss(batch: tuple[Float[Array, "b d"], Float[Array, "b k 2"]]) -> Float[Array, "k"]:
+    return batch[1].sum(axis=(0, 2))
+
+
+def bad(flag):
+    m = jnp.zeros((3, 4))
+    batch = (m, m)
+    total = loss(batch)
+    return total
+"#;
+        let messages: Vec<String> = analyze(wrong).errors.iter().map(|error| error.message.clone()).collect();
+        assert_eq!(messages, ["call to loss: argument 'batch[1]' expected rank 3, got rank 2"]);
+    }
+
+    /// Each expected shape here is the shape that the real library gives
+    /// (`oracle/check.py` runs these sources).
+    #[test]
+    fn constants_and_expressions_as_dims() {
+        shapes_are(
+            r#"import equinox as eqx
+import jax
+import jax.numpy as jnp
+from jaxtyping import Array, Float
+
+img_size = 16
+patch_size = 4
+num_patches = (img_size // patch_size) ** 2
+patch_dim = patch_size * patch_size
+
+
+class Flat(eqx.Module):
+    lin: eqx.nn.Linear
+
+    def __init__(self, key):
+        self.lin = eqx.nn.Linear(num_patches * patch_dim, 8, key=key)
+
+    def __call__(self, x: Float[Array, "num_patches*patch_dim"]) -> Float[Array, "latent"]:
+        return self.lin(x)
+
+
+class Half(eqx.Module):
+    def __call__(self, x: Float[Array, "half*2"]) -> Float[Array, "half"]:
+        return x[::2]
+
+
+def halve(x: Float[Array, "half*2"]) -> Float[Array, "half"]:
+    return x[::2]
+
+
+def make(n: int) -> tuple[Float[Array, "n num_patches patch_dim"], int]:
+    items = [jnp.zeros((n, num_patches, patch_dim)), n]
+    return tuple(items)
+
+
+def lead(x: Float[Array, "b s 2"]):
+    kept = x.reshape(len(x), -1)
+    return kept
+
+
+whole = make(1024)
+flat = whole[0].reshape(-1, num_patches * patch_dim)
+other = jnp.reshape(whole[0], (-1, patch_dim))
+model = Flat(jax.random.PRNGKey(0))
+single = model(flat[0])
+z = eqx.filter_vmap(model)(flat)
+wide = jnp.concatenate([z, jnp.ones((z.shape[0], 1))], axis=1)
+half_model = Half()
+h1 = half_model(jnp.zeros(10))
+h2 = jax.vmap(half_model)(jnp.zeros((3, 10)))
+h3 = halve(jnp.zeros(10))
+"#,
+            &[
+                ("flat", Some(&["1024", "256"])),
+                ("other", Some(&["num_patches*1024", "16"])),
+                ("single", Some(&["latent"])),
+                ("z", Some(&["1024", "latent"])),
+                ("wide", Some(&["1024", "latent+1"])),
+                // Only the expression has the name.
+                ("h1", Some(&["?"])),
+                ("h2", Some(&["3", "?"])),
+                ("h3", Some(&["?"])),
+                ("kept", Some(&["b", "s*2"])),
+            ],
+        );
+        // The local constant of a function is not the dim of a parameter.
+        let local = "import jax.numpy as jnp\nfrom jaxtyping import Array, Float\n\ndef f(x: Float[Array, \"n 4\"]):\n    n = 4\n    y = x.reshape(n, -1)\n    return y\n";
+        assert_eq!(probe(local, "y"), (Some(shape(&["4", "?"])), 0));
+        // A name with two values, or with a value that the file does not
+        // prove, cancels no dim and gives no error.
+        for size in ["size = 4\nsize = 8", "size = int(\"8\")"] {
+            let source = format!("import jax.numpy as jnp\nfrom jaxtyping import Array, Float\n\n{size}\n\ndef f(x: Float[Array, \"n size\"], w: Float[Array, \"size k\"]):\n    y = x.reshape(-1, size)\n    z = y @ w\n    return z\n");
+            assert_eq!(probe(&source, "y"), (Some(shape(&["?", "size"])), 0), "{source}");
+        }
+    }
+
+    /// Each expected shape here is the shape that the real library gives
+    /// (`oracle/check.py` runs these sources). A module keeps its name through
+    /// a training step only when the step is proven to give it back.
+    #[test]
+    fn modules_that_a_step_gives_back() {
+        let head = r#"import equinox as eqx
+import jax
+import jax.numpy as jnp
+import optax
+from jaxtyping import Array, Float
+
+
+class M(eqx.Module):
+    lin: eqx.nn.Linear
+
+    def __init__(self, inp: int, out: int):
+        self.lin = eqx.nn.Linear(inp, out, key=jax.random.PRNGKey(0))
+
+    def __call__(self, x):
+        return self.lin(x)
+
+
+def zeros(m):
+    return jax.tree_util.tree_map(jnp.zeros_like, m)
+
+
+@eqx.filter_jit
+def step(m, n):
+    m = eqx.apply_updates(m, zeros(m))
+    return m, n
+
+
+def bare(m):
+    m = optax.apply_updates(m, zeros(m))
+    return m
+
+
+def other(m, n):
+    return M(4, 9), n
+
+
+def rebuild(m, n):
+    m = M(4, 9)
+    return m, n
+
+
+def swap(a, b):
+    return b, a
+
+
+def maybe(m, n):
+    if n > 0:
+        return M(4, 9), n
+    return m, n
+
+
+def outer(f):
+    return lambda m, n: (M(4, 9), n)
+
+
+@outer
+def wrapped(m, n):
+    return m, n
+
+
+x = jnp.zeros((5, 4))
+"#;
+        let layer = "eqx.nn.Linear(4, 7, key=jax.random.PRNGKey(0))";
+        for new in ["M(4, 7)", layer] {
+            for (update, kept) in [
+                ("    a, n = step(a, 1)", true),
+                ("    (a, b), n = step((a, b), 1)", true),
+                ("    n, a = swap(a, 1)", true),
+                ("    a = bare(a)", true),
+                ("    a = eqx.apply_updates(a, zeros(a))", true),
+                ("    a, n = step(b, 1)", false),
+                ("    (a, b), n = step((b, a), 1)", false),
+                ("    a, b = swap(a, b)", false),
+                ("    a, n = other(a, 1)", false),
+                ("    a, n = rebuild(a, 1)", false),
+                ("    a, n = maybe(a, 1)", false),
+                ("    a, n = wrapped(a, 1)", false),
+            ] {
+                let source = format!("{head}a = {new}\nb = M(4, 9)\nfor _ in range(2):\n{update}\nr = jax.vmap(a)(x)\n");
+                let want = kept.then(|| shape(&["5", "7"]));
+                assert_eq!(probe(&source, "r"), (want, 0), "{new} {update}");
+            }
+        }
+        // A typed parameter.
+        let typed = format!("{head}def train(m: M, y: Float[Array, \"b 4\"]):\n    m, n = step(m, 1)\n    r = jax.vmap(m)(y)\n    return r\n");
+        assert_eq!(probe(&typed.replace("return self.lin(x)", "return x * 2"), "r"), (Some(shape(&["b", "4"])), 0));
+    }
+
+    /// The training file of a user: `oracle/check.py` runs it.
+    #[test]
+    fn a_training_file_with_tuples_of_modules_and_arrays() {
+        let source = r#"import equinox as eqx
+import jax
+import jax.numpy as jnp
+import jaxtyping
+import optax
+from jaxtyping import Array, PyTree
+
+img_size = 16
+patch_size = 4
+num_patches = (img_size // patch_size) ** 2
+patch_dim = patch_size * patch_size
+
+batch_size = 256
+pos_dim = 2
+act_dim = 2
+
+latent_dim = 8
+
+
+def step(
+    pos: jaxtyping.Float[jaxtyping.Array, "pos_dim"],
+    action: jaxtyping.Float[jaxtyping.Array, "act_dim"],
+) -> jaxtyping.Float[jaxtyping.Array, "pos_dim"]:
+    return jnp.clip(pos + jnp.clip(action, -0.1, 0.1), 0.0, 1.0)
+
+
+def render(
+    pos: jaxtyping.Float[jaxtyping.Array, "pos_dim"],
+    size=img_size,
+    sigma: float = 0.05,
+) -> jaxtyping.Float[jaxtyping.Array, "img_size img_size"]:
+    g = (jnp.arange(size) + 0.5) / size
+    xx, yy = jnp.meshgrid(g, g, indexing="xy")
+    return jnp.exp(-((xx - pos[0]) ** 2 + (yy - pos[1]) ** 2) / (2 * sigma**2))
+
+
+def patches(
+    img: jaxtyping.Float[jaxtyping.Array, "img_size img_size"],
+    p: int = patch_size,
+) -> jaxtyping.Float[jaxtyping.Array, "num_patches patch_dim"]:
+    return (
+        img.reshape(img_size // p, p, img_size // p, p)
+        .transpose(0, 2, 1, 3)
+        .reshape(-1, p * p)
+    )
+
+
+def make_batch(
+    batch_size: int,
+    key: jaxtyping.PRNGKeyArray,
+    patch_size: int = patch_size,
+    img_size: int = img_size,
+    sigma: float = 0.05,
+) -> tuple[
+    jaxtyping.Float[jaxtyping.Array, "batch_size pos_dim"],
+    jaxtyping.Float[jaxtyping.Array, "batch_size act_dim"],
+    jaxtyping.Float[jaxtyping.Array, "batch_size pos_dim"],
+    jaxtyping.Float[jaxtyping.Array, "batch_size num_patches patch_dim"],
+    jaxtyping.Float[jaxtyping.Array, "batch_size num_patches patch_dim"],
+]:
+    def _random_batch(key: jaxtyping.PRNGKeyArray):
+        key, subkey = jax.random.split(key)
+        random_pos = jax.random.uniform(key, (2,))
+        random_act = jax.random.uniform(subkey, (2,), minval=-0.1, maxval=0.1)
+        next_pos = step(random_pos, random_act)
+
+        in_img = render(random_pos, size=img_size, sigma=sigma)
+        in_img = patches(in_img, p=patch_size)
+
+        next_img = render(next_pos, size=img_size, sigma=sigma)
+        next_img = patches(next_img, p=patch_size)
+
+        return (random_pos, random_act, next_pos, in_img, next_img)
+
+    _key, subkey = jax.random.split(key)
+
+    batches = jax.vmap(_random_batch)(jax.random.split(subkey, batch_size))
+    return batches
+
+
+class PredictorModel(eqx.Module):
+    mlp: eqx.nn.MLP
+
+    def __init__(self, in_size: int, out_size: int, key: jaxtyping.PRNGKeyArray):
+        self.mlp = eqx.nn.MLP(in_size, out_size, width_size=256, depth=3, key=key)
+
+    def __call__(
+        self,
+        x: jaxtyping.Float[jaxtyping.Array, "latent_dim"],
+        act: jaxtyping.Float[jaxtyping.Array, "act_dim"],
+    ) -> jaxtyping.Float[jaxtyping.Array, "latent_dim"]:
+        return self.mlp(jnp.concatenate([x, act], axis=-1))
+
+
+class BaselineModel(eqx.Module):
+    mlp: eqx.nn.MLP
+
+    def __init__(self, in_size: int, out_size: int, key: jaxtyping.PRNGKeyArray):
+        self.mlp = eqx.nn.MLP(in_size, out_size, width_size=256, depth=3, key=key)
+
+    def __call__(
+        self, x: jaxtyping.Float[jaxtyping.Array, "num_patches*patch_dim"]
+    ) -> jaxtyping.Float[jaxtyping.Array, "latent_dim"]:
+        return self.mlp(x)
+
+
+def loss_fn(
+    models: tuple[PyTree, PyTree],
+    batch: tuple[
+        jaxtyping.Float[jaxtyping.Array, "batch_size pos_dim"],
+        jaxtyping.Float[jaxtyping.Array, "batch_size act_dim"],
+        jaxtyping.Float[jaxtyping.Array, "batch_size pos_dim"],
+        jaxtyping.Float[jaxtyping.Array, "batch_size num_patches patch_dim"],
+        jaxtyping.Float[jaxtyping.Array, "batch_size num_patches patch_dim"],
+    ],
+) -> jaxtyping.Float[jaxtyping.Array, ""]:
+    def cov_loss(z):
+        c = jnp.cov(z, rowvar=False)
+        return jnp.sum((c - jnp.diag(jnp.diag(c))) ** 2) / z.shape[1]
+
+    encoder, predictor = models
+    _in_pos, in_act, _out_pos, in_patches, out_patches = batch
+    z = eqx.filter_vmap(encoder)(in_patches.reshape(len(in_patches), -1))
+    z_next = eqx.filter_vmap(encoder)(out_patches.reshape(len(out_patches), -1))
+    pred = eqx.filter_vmap(predictor)(z, in_act)
+
+    loss = (
+        25 * jnp.mean((pred - z_next) ** 2)
+        + 25
+        * (
+            jnp.mean(jax.nn.relu(1.0 - jnp.sqrt(jnp.var(z, axis=0) + 1e-4)))
+            + jnp.mean(jax.nn.relu(1.0 - jnp.sqrt(jnp.var(z_next, axis=0) + 1e-4)))
+        )
+        + 1 * (cov_loss(z) + cov_loss(z_next))
+    )
+
+    return loss
+
+
+@eqx.filter_jit
+def step_fn(
+    model: tuple[PyTree, PyTree],
+    batch: tuple[
+        jaxtyping.Float[jaxtyping.Array, "batch_size pos_dim"],
+        jaxtyping.Float[jaxtyping.Array, "batch_size act_dim"],
+        jaxtyping.Float[jaxtyping.Array, "batch_size pos_dim"],
+        jaxtyping.Float[jaxtyping.Array, "batch_size num_patches patch_dim"],
+        jaxtyping.Float[jaxtyping.Array, "batch_size num_patches patch_dim"],
+    ],
+    optimizer: optax.GradientTransformation,
+    opt_state: optax.OptState,
+):
+    value, grads = eqx.filter_value_and_grad(loss_fn)(model, batch)
+    updates, opt_state = optimizer.update(
+        grads, opt_state, eqx.filter(model, eqx.is_array)
+    )
+    model = eqx.apply_updates(model, updates)
+    return model, opt_state, value
+
+
+model = BaselineModel(num_patches * patch_dim, latent_dim, jax.random.PRNGKey(0))
+predictor_model = PredictorModel(
+    latent_dim + act_dim, latent_dim, jax.random.PRNGKey(1)
+)
+
+optimizer = optax.adam(1e-3)
+opt_state = optimizer.init(eqx.filter((model, predictor_model), eqx.is_inexact_array))
+
+key = jax.random.PRNGKey(0)
+for epoch in range(1):
+    key, subkey = jax.random.split(key)
+    batch = make_batch(batch_size, subkey, patch_size=patch_size)
+    (model, predictor_model), opt_state, loss_val = step_fn(
+        (model, predictor_model), batch, optimizer, opt_state
+    )
+    print(f"Epoch {epoch}, Loss: {loss_val}")
+
+
+large_batch = make_batch(1024, key, patch_size=patch_size)
+z = eqx.filter_vmap(model)(
+    large_batch[3].reshape(-1, num_patches * patch_dim)
+)  # should be shape (1024, latent_dim)
+z1 = jnp.concatenate(
+    [z, jnp.ones((z.shape[0], 1))], axis=1
+)  # shape (1024, latent_dim + 1)
+"#;
+        let analysis = analyze(source);
+        let messages: Vec<&str> = analysis.errors.iter().map(|error| error.message.as_str()).collect();
+        assert_eq!(messages, ["elementwise + incompatible shapes, got [pos_dim] and [act_dim]"]);
+        assert_eq!(analysis.errors[0].kind, ShapeErrorKind::Approximation);
+        let found = |name: &str| analysis.assignment_shapes.iter().rev().find(|hint| hint.name == name).map(|hint| hint.shape.clone());
+        for (name, want) in [
+            ("in_act", Some(vec!["batch_size", "act_dim"])),
+            ("in_patches", Some(vec!["batch_size", "num_patches", "patch_dim"])),
+            ("loss_val", Some(vec![])),
+            ("batch", None),
+            ("large_batch", None),
+            ("z", Some(vec!["1024", "latent_dim"])),
+            ("z1", Some(vec!["1024", "latent_dim+1"])),
+        ] {
+            assert_eq!(found(name), want.map(|dims| shape(&dims)), "{name}");
+        }
     }
 }

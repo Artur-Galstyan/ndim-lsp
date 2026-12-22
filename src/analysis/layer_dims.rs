@@ -18,6 +18,8 @@
 //!
 //! A slice writes its size in the same way (`ShapeCtx::slice_size`).
 
+use std::collections::HashSet;
+
 use tree_sitter::Node;
 
 use super::modules::{KEYWORDS, PROBE_FUNCTION};
@@ -26,10 +28,11 @@ use super::{
     normalize_dim,
 };
 use crate::layers::{PADDING_NAME, UNPROVEN_DIM, map_layer_dims};
+use crate::known_functions::{infer_symbolic_minus_one, sequence_inner};
 use crate::python_ast::dim_symbols;
 use crate::types::{
     CallArgument, FREE_DIM, LITERAL_DIM, LayerKind, MAX_DIM_TEXT, UNKNOWN_DIM, dims_canonically_equal, factor_text,
-    fold_integers, has_mark, is_free_dim, is_named_size, literal_dim, min_form, offset_dim,
+    fold_integers, has_mark, is_free_dim, is_named_size, is_variadic_dim, literal_dim, literal_mark, min_form, offset_dim, split_top_level,
 };
 
 enum Value {
@@ -75,6 +78,7 @@ impl ShapeCtx<'_> {
         let marked_name = |dim: &str| {
             dim_symbols(dim).any(|name| {
                 has_mark(name)
+                    && self.text.contains(name)
                     && !self.synthetic_text.contains_key(name)
                     && values().flat_map(|v| dim_symbols(v)).any(|word| word == name)
             })
@@ -156,6 +160,84 @@ impl ShapeCtx<'_> {
         }
         let written = self.dim_at(&normalize_dim(stop, self.aliases, self.hierarchy, byte), byte);
         !is_free_dim(&written) && dims_canonically_equal(&written, axis)
+    }
+
+    /// The integer of `text`, an expression of integers and names that each hold
+    /// one integer at `at`.
+    fn integer_of(&self, text: &str, at: Node) -> Option<i64> {
+        fold_integers(&replace_words(text, &|word| self.constant_before(at, word)))
+    }
+
+    /// `x.reshape(...)` with a size that has the name of an annotation dim. A
+    /// name with one proven integer is that integer, and a dim of `x` with the
+    /// name of a module constant is taken as that constant. That is no proof, so the `-1`
+    /// dim is free then: it conflicts with nothing. With any other name, the
+    /// `-1` dim is unknown.
+    pub(super) fn reshape_by_names(&self, input: &str, args: &[CallArgument], args_node: Node, scope_idx: usize) -> Option<Vec<String>> {
+        let shape = self.resolve_shape(input, scope_idx).filter(|shape| !shape.iter().any(|dim| is_variadic_dim(dim)))?;
+        let values: Vec<&String> = args
+            .iter()
+            .map(|arg| match arg {
+                CallArgument::Positional { value } => Some(value),
+                CallArgument::Keyword { name, value } => matches!(name.as_str(), "shape" | "newshape" | "size").then_some(value),
+            })
+            .collect::<Option<_>>()?;
+        let sizes: Vec<&str> = match values[..] {
+            [size] => sequence_inner(size.trim()).map_or(vec![size.as_str()], split_top_level),
+            _ => values.into_iter().map(String::as_str).collect(),
+        };
+        let sizes = sizes.into_iter().map(str::trim).filter(|size| !size.is_empty());
+        let byte = args_node.start_byte();
+        let (mut known, mut constants) = (Some(1i64), HashSet::new());
+        let mut output = Vec::new();
+        for size in sizes {
+            if size == "-1" {
+                output.push(size.to_string());
+                continue;
+            }
+            let integer = self.integer_of(size, args_node);
+            known = known.zip(integer).and_then(|(known, integer)| known.checked_mul(integer));
+            let symbol = dim_symbols(size).find(|word| self.is_annotation_symbol(word));
+            output.push(match (integer, symbol) {
+                (Some(value), Some(name)) => literal_mark(&format!("{FREE_DIM}{name}{LITERAL_DIM}{value}"), value),
+                (Some(value), None) => value.to_string(),
+                _ if size.starts_with('*') => return None,
+                _ if size.contains("__synth_") => UNKNOWN_DIM.to_string(),
+                _ if size.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.')) => {
+                    self.with_free_argument_dims(vec![size.to_string()], args, byte).pop()?
+                }
+                _ => UNKNOWN_DIM.to_string(),
+            });
+            constants.extend(dim_symbols(size));
+        }
+        let mut inferred = (0..output.len()).filter(|at| output[*at] == "-1");
+        let Some(at) = inferred.next() else {
+            return Some(output);
+        };
+        if inferred.next().is_some() {
+            return None;
+        }
+        drop(inferred);
+        output[at] = known.and_then(|known| {
+            let same_name = |word: &str| {
+                let word = word.strip_prefix(FREE_DIM).unwrap_or(word);
+                let module = || nearest_binding(args_node, word, self).0.kind() == "module";
+                (constants.contains(word) && module()).then(|| self.constant_before(args_node, word)).flatten()
+            };
+            let dims: Vec<String> = shape
+                .iter()
+                .map(|dim| replace_words(dim, &same_name))
+                .map(|dim| literal_dim(&dim).map(str::to_string).or_else(|| Some(fold_integers(&dim)?.to_string())).unwrap_or(dim))
+                .collect();
+            let dim = infer_symbolic_minus_one(&dims, &[known.to_string()]).filter(|dim| !dim.contains(UNKNOWN_DIM))?;
+            // A reader takes `n` next to a variable `n` as its value.
+            if dim_symbols(&dim).any(|word| constants.contains(word.strip_prefix(FREE_DIM).unwrap_or(word))) {
+                return None;
+            }
+            Some(if dims == shape || is_free_dim(&dim) { dim } else { format!("{FREE_DIM}{dim}") })
+        })
+        .unwrap_or_else(|| UNKNOWN_DIM.to_string());
+        Some(output)
     }
 
     /// Whether `step` is a proven negative integer.
@@ -590,6 +672,21 @@ impl ShapeCtx<'_> {
     }
 }
 
+/// `text` with each name that `value` knows replaced by its value.
+fn replace_words(text: &str, value: &dyn Fn(&str) -> Option<String>) -> String {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let end = rest.find(|c| !is_word(c)).unwrap_or(rest.len());
+        out.push_str(&value(&rest[..end]).unwrap_or_else(|| rest[..end].to_string()));
+        let other = rest[end..].find(is_word).map_or(rest.len(), |at| end + at);
+        out.push_str(&rest[end..other]);
+        rest = &rest[other..];
+    }
+    out
+}
+
 /// The node of parameter `name` of `function`.
 fn parameter<'t>(function: Node<'t>, name: &str, text: &str) -> Option<Node<'t>> {
     let parameters = function.child_by_field_name("parameters")?;
@@ -620,7 +717,7 @@ fn has_string_default(function: Node, name: &str, text: &str) -> bool {
 }
 
 /// Whether the annotation of parameter `name` of `function` is `int`.
-pub(super) fn has_int_annotation(function: Node, name: &str, text: &str) -> bool {
+pub(crate) fn has_int_annotation(function: Node, name: &str, text: &str) -> bool {
     parameter_annotation(function, name, text) == Some("int")
 }
 

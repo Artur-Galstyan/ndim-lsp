@@ -342,6 +342,9 @@ impl Shift for FunctionShapeScope {
             end_byte,
             shapes: _,
             return_shape: _,
+            return_items: _,
+            tuple_params: _,
+            size_params: _,
             param_order: _,
             all_params: _,
             dimension_sites,
@@ -696,7 +699,7 @@ impl SyntaxRecord {
         let scopes = extract_jaxtyping_shapes(unit, text)?;
         let mut symbols: Vec<u64> = scopes
             .iter()
-            .flat_map(|s| s.shapes.values().flatten().chain(s.return_shape.iter().flatten()))
+            .flat_map(|s| s.shapes.values().flatten().chain(s.declared_dims()))
             .flat_map(|dim| dim_symbols(dim))
             .map(|symbol| name_hash(symbol.as_bytes()))
             .collect();
@@ -1002,6 +1005,9 @@ impl UnitMemo {
             end_byte: root.end_byte(),
             shapes: HashMap::new(),
             return_shape: None,
+            return_items: None,
+            tuple_params: HashMap::new(),
+            size_params: Vec::new(),
             param_order: Vec::new(),
             all_params: Vec::new(),
             dimension_sites: Vec::new(),

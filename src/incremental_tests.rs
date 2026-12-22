@@ -485,6 +485,9 @@ mod shift {
             end_byte: 50,
             shapes: HashMap::from([("x".to_string(), vec!["n".to_string()])]),
             return_shape: Some(vec!["n".into()]),
+            return_items: None,
+            tuple_params: Default::default(),
+            size_params: Vec::new(),
             param_order: vec!["x".into()],
             all_params: vec!["x".into()],
             dimension_sites: vec![ShapeDimensionSite {

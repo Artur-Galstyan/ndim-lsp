@@ -18,7 +18,7 @@ use super::{
     is_scalar_expr, is_tuple_value, nearest_binding, scalar_dim_expr, shape_of_expression,
 };
 use crate::resolution::resolve_call_target;
-use crate::types::FREE_DIM;
+use crate::types::{FREE_DIM, TupleItems};
 
 /// The longest sequence a comprehension is expanded to for `stack` and its
 /// family, which take their count from the number of names in the list.
@@ -37,6 +37,7 @@ struct Undo {
     shape: Option<Vec<String>>,
     set: Option<Vec<String>>,
     carry: Option<usize>,
+    items: Option<TupleItems>,
     scalar_dim: Option<String>,
     masked: bool,
 }
@@ -69,6 +70,7 @@ impl Frame {
         let key = (self.scope, name.clone());
         let shape = ctx.scopes[self.scope].shapes.remove(&name);
         let carry = ctx.tuple_carries.remove(&key);
+        let items = ctx.tuple_items.remove(&key);
         let scalar_dim = ctx.scalar_dims.remove(&key);
         let mut set = None;
         let mut masked = false;
@@ -99,6 +101,7 @@ impl Frame {
             shape,
             set,
             carry,
+            items,
             scalar_dim,
             masked,
         });
@@ -124,6 +127,9 @@ impl Frame {
             }
             if let Some(len) = undo.carry {
                 ctx.tuple_carries.insert(key.clone(), len);
+            }
+            if let Some(items) = undo.items {
+                ctx.tuple_items.insert(key.clone(), items);
             }
             if let Some(dim) = undo.scalar_dim {
                 ctx.scalar_dims.insert(key, dim);

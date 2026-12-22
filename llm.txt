@@ -1461,7 +1461,7 @@ Tuple results (2026-11-11, each shape checked by `oracle/check.py`):
   `tuple_rhs_shapes`). The body is read with the arguments of the call. A
   star or a nested target, a count that does not fit, and a transform
   decorator give no shape. One name for the whole tuple (`p = f(x)`) has no
-  shape, and `-> tuple[...]` is not read: the body gives the items.
+  shape. (Since 2026-12-22 `-> tuple[...]` is read, see below.)
 - A fully annotated function with `return <expression>` and no return
   annotation: the body gives the shape (`apply_user_function` falls back to
   `apply_seeded_user_function`). Before, only `return <name>` gave one.
@@ -1709,6 +1709,43 @@ Truth-driven gaps (2026-11-22, each shape checked by `oracle/check.py`):
   (`None` keeps the dim); `return_indices` gives nothing.
 - Open: `x.diag(k)` on symbolic dims, `F.unfold` and `x.unfold` with a
   symbolic dim and a step over 1, and torch `any(())`, which keeps the shape.
+
+- Tuple annotations, constants as sizes, and modules in a training step
+  (2026-12-22, from the training file of a user).
+  - An annotation is read by its form (`Annotation` in `python_ast.rs`): one
+    array, a tuple with its items, or another container. `list[...]`,
+    `dict[...]`, `Callable`, `*xs: Float[...]`, `tuple[A, ...]`, and a union of
+    two shapes are never one array (before, the first string won). A union with
+    one form that holds arrays has that form (`Float[...] | None`).
+  - `-> tuple[A, B]` gives the items for an unpack, `f(x)[i]`, and `t = f(x);
+    t[i]` (`return_items`, `user_tuple_items`); the body gives the items that
+    the annotation leaves open. A parameter `batch: tuple[A, B]` holds its items
+    (`tuple_params`), and a call checks item i as the parameter `batch[i]`
+    (`flat_annotations`). `ctx.tuple_items` holds each tuple whose items differ,
+    `tuple_carries` those with one shape. `p = (a, b)` keeps its items too.
+  - An `int` parameter that the body never binds again gives its argument to
+    the dim of that name (`int_arguments`, `size_params` for an imported
+    function): `make(1024)` with `-> "n 3"` is `[1024, 3]`. An argument that is
+    no integer, name, or left-out integer default gives `?`, never the name of
+    the callee. A name that stands only in an expression dim (`x: "n*2"`) is `?`
+    in the result, and an expression dim no longer makes a module call unknown.
+  - `reshape(-1, D)` where `D` is also a dim (`reshape_by_names`): a name with a
+    proven integer is that integer, and a dim of the input with the name of a
+    MODULE constant that the size reads is taken as that constant. The last step
+    is a convention, not a proof (jaxtyping does not bind `D = 64` to `"n D"`),
+    so the `-1` dim is free and gives no error. Any other name gives
+    `[n, ?]`. A constant can be an expression of constants, with `**`
+    (`constant_value`).
+  - `len(x)` is dim 0 of `x`. A free dim keeps its place in `jnp.ones((z.shape[0],
+    1))` (`marked_name` looks for the name in the file).
+  - A name keeps its module or layer through `m = eqx.apply_updates(m, u)`
+    (also optax) and `(m, n), s = step((m, n), s)`, when `step` is a function of
+    this file with one `return` that gives the parameter back, binds it only by
+    `apply_updates`, and gets an argument written as the target (`gives_back`).
+- Open: the return annotation of a function with an unannotated parameter is
+  read only for a tuple; a module that a function gets as a parameter without
+  a class annotation (`encoder, predictor = models`); `tuple[A, ...]` and a
+  tuple literal as an argument (`f((a, b))`) have no items.
 
 Test rule from the same audit: an expected shape in a test must come from the
 real library, not from the belief of the author. Eight tests asserted a wrong

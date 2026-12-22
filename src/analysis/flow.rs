@@ -22,7 +22,7 @@ use super::{
 };
 use crate::imports::ImportScopes;
 use crate::resolution::resolve_call_target;
-use crate::types::{ImportPath, shapes_canonically_equal};
+use crate::types::{ImportPath, TupleItems, shapes_canonically_equal};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Role {
@@ -577,6 +577,7 @@ fn written_names(lhs: &Lhs) -> Vec<&str> {
 struct Binding {
     shape: Option<Vec<String>>,
     carry: Option<usize>,
+    items: Option<TupleItems>,
     dim: Option<String>,
 }
 
@@ -584,6 +585,7 @@ impl Binding {
     fn same_as(&self, other: &Binding) -> bool {
         self == other
             || (self.carry == other.carry
+                && self.items == other.items
                 && self.dim == other.dim
                 && matches!((&self.shape, &other.shape),
                     (Some(a), Some(b)) if shapes_canonically_equal(a, b)))
@@ -593,6 +595,7 @@ impl Binding {
         Binding {
             shape: None,
             carry: None,
+            items: None,
             dim: None,
         }
     }
@@ -604,6 +607,7 @@ impl ShapeCtx<'_> {
         Binding {
             shape: self.scopes[scope].shapes.get(name).cloned(),
             carry: self.tuple_carries.get(&key).copied(),
+            items: self.tuple_items.get(&key).cloned(),
             dim: self.scalar_dims.get(&key).cloned(),
         }
     }
@@ -624,6 +628,11 @@ impl ShapeCtx<'_> {
             self.tuple_carries.insert(key.clone(), len);
         } else if !self.tuple_carries.is_empty() {
             self.tuple_carries.remove(&key);
+        }
+        if let Some(items) = &binding.items {
+            self.tuple_items.insert(key.clone(), items.clone());
+        } else if !self.tuple_items.is_empty() {
+            self.tuple_items.remove(&key);
         }
         match &binding.dim {
             Some(dim) => {
@@ -846,14 +855,15 @@ fn unstable_names(open: &Open, backs: &[&Exit], ctx: &ShapeCtx) -> HashSet<Strin
     }
     let mut unknown: HashSet<String> = HashSet::new();
     for (name, _) in &deps {
-        let Some(entry) = open.entry.get(name).and_then(|b| b.shape.as_ref()) else {
+        let Some(entry) = open.entry.get(name).filter(|b| b.shape.is_some() || b.items.is_some()) else {
             continue;
         };
         if reads.contains(name)
             && backs.iter().any(|b| {
                 b.get(name)
-                    .is_some_and(|(binding, _)| {
-                        !binding.shape.as_ref().is_some_and(|shape| shapes_canonically_equal(shape, entry))
+                    .is_some_and(|(binding, _)| match (&binding.shape, &entry.shape) {
+                        (Some(now), Some(before)) => !shapes_canonically_equal(now, before),
+                        (now, before) => now.is_some() != before.is_some() || binding.items != entry.items,
                     })
             })
         {

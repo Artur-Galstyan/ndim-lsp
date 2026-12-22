@@ -591,7 +591,7 @@ fn bracket_inner(text: &str) -> Option<&str> {
 }
 
 /// The text inside the brackets of a sequence. `(a)*(b)` has no outer pair.
-fn sequence_inner(text: &str) -> Option<&str> {
+pub(crate) fn sequence_inner(text: &str) -> Option<&str> {
     let inner = bracket_inner(text)?;
     let mut depth = 0usize;
     for (at, c) in text.char_indices() {
@@ -2233,7 +2233,7 @@ fn resolve_shape_index(dim: &str, shapes: &dyn ShapeLookup) -> Option<String> {
 /// The size that `-1` stands for: the product of the input dims over the
 /// product of the known dims. Equal factors cancel and the integers fold. A
 /// known dim that the input does not have stays as a divisor: `d//heads`.
-fn infer_symbolic_minus_one(input_shape: &[String], known_dims: &[String]) -> Option<String> {
+pub(crate) fn infer_symbolic_minus_one(input_shape: &[String], known_dims: &[String]) -> Option<String> {
     let factors = |dims: &[String]| -> Vec<String> {
         let plain = |dim: &str| dim.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '*'));
         dims.iter()
