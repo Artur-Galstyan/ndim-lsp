@@ -1402,6 +1402,7 @@ pub enum KnownFunction {
     TakeAlongAxis,
     PutAlongAxis,
     Nonzero,
+    FlatNonzero,
     Argwhere,
     SearchSorted,
     Extract,

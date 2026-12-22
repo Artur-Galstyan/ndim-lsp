@@ -1747,6 +1747,44 @@ Truth-driven gaps (2026-11-22, each shape checked by `oracle/check.py`):
   a class annotation (`encoder, predictor = models`); `tuple[A, ...]` and a
   tuple literal as an argument (`f((a, b))`) have no items.
 
+- Attack audit (2026-12-22, 21 findings, each shape checked by the real library).
+  - torch pairs: `kthvalue(input, k, dim=-1, keepdim=False)`, so `keepdim` is
+    positional 3 (method 2). `torch.max(x, y)[0]` of two tensors is a row
+    (`elementwise_max_min`). `a, b = x.max(1)`, `min`, `sort` is the pair only
+    for a torch receiver or in a file that imports only torch
+    (`method_backend`), else the rows rule. An `is_transformed` function is also
+    a generator (`is_generator`): its call has no shape and no items.
+  - `diagonal` and `trace` read `offset`, `axis1=0`, `axis2=1` (torch `dim1`,
+    `dim2`) in every library. The old rule took the last two axes. An offset
+    needs literal dims, as `diag(k)` (`diagonal_dim`).
+  - `transpose`/`permute`: axes that are written and not proven give nothing,
+    `None` is the reverse. `moveaxis` inserts from the lowest destination on.
+  - `size=N` of `jnp.nonzero`, `argwhere`, `flatnonzero`, and `where(x)` is the
+    count (`nonzero_dim`). `nonzero(x)` and `where(x)` are tuple functions, so
+    `[i]` works.
+  - Variadic dims. A rule counts `*b` or `...` as one axis. `over_variadic` runs
+    the rule again with no axis and with two axes in its place: the result must
+    be the same, or a run-time failure, else there is no shape. A dim that mixes
+    the variadic dim with others (`*b*n`) is `?`. It costs nothing for other
+    shapes. `x.T` has no shape then, and the `vmap` axes need a fixed place
+    (`fixed_axis`, `stack_axis`). Layers do not go through it.
+  - Conv and pool formulas put a padding, kernel, or stride expression in
+    brackets (`operand_text`, `factor_text`).
+  - A size name that a loop body binds again is `?` from the start of the loop
+    to that binding (`forget_changed_sizes`).
+  - `arange(n - 10)` stays `n-10`: it assumes an axis with that many items, as
+    the slice `x[10:]` does. For a smaller axis the real size is 0.
+  - A size of a callee in the caller (`specialize_with_arguments`). The body
+    runs with the names of its parameters, which its hints show. When the result
+    has such a name, the body runs again, with no hints, on the values of the
+    arguments (`call_defaults`; `?` for a value with no proof, a splat, and
+    `cfg.n`). A local integer of the callee with no proven dim is `?` in the
+    result. When a dim of the caller has the name of a parameter, the call
+    writes no hints. `f(x.shape[1])` for the dim `b` does not pass an array `b`
+    (`without_array_names`).
+  - Left: the hints of a body that two calls (also through `grad` or `vmap`)
+    run with different shapes are those of the first call.
+
 Test rule from the same audit: an expected shape in a test must come from the
 real library, not from the belief of the author. Eight tests asserted a wrong
 behavior as correct (`cumsum` without axis, `expand_as` to a wrong target,

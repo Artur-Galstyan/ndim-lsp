@@ -267,7 +267,7 @@ fn classify_layer_text(call: &ResolvedCallSignature) -> Option<LayerKind> {
         }),
         // flax attention: `out_features` defaults to the features of the query.
         "MultiHeadDotProductAttention" | "MultiHeadAttention" | "SelfAttention"
-            if is_flax_module && !call.bindings.contains_key("out_features") =>
+            if is_flax_module && call.bindings.get("out_features").is_none_or(|features| features.trim() == "None") =>
         {
             Some(LayerKind::ShapePreserving { name: owner.to_string() })
         }
@@ -1498,7 +1498,7 @@ fn conv_spatial_dim(spatial_dim: &str, kernel_size: &str, stride: &str, padding:
             if let Some(s) = stride_val {
                 format!("({})/{}+1", inner, s)
             } else {
-                format!("({})/{}+1", inner, stride)
+                format!("({})/{}+1", inner, operand_text(stride))
             }
         }
     } else {
@@ -1512,7 +1512,7 @@ fn conv_spatial_dim(spatial_dim: &str, kernel_size: &str, stride: &str, padding:
             };
             inner = apply_offset(&inner, pad);
         } else {
-            inner = format!("{}+2*{}", inner, padding);
+            inner = format!("{}+2*{}", inner, operand_text(padding));
         }
 
         // Subtract kernel_size
@@ -1522,7 +1522,7 @@ fn conv_spatial_dim(spatial_dim: &str, kernel_size: &str, stride: &str, padding:
             };
             inner = apply_offset(&inner, kernel);
         } else {
-            inner = format!("{}-{}", inner, kernel_size);
+            inner = format!("{}-{}", inner, factor_text(kernel_size));
         }
 
         // Divide by stride and add 1
@@ -1531,7 +1531,7 @@ fn conv_spatial_dim(spatial_dim: &str, kernel_size: &str, stride: &str, padding:
         } else if let Some(s) = stride_val {
             format!("({})/{}+1", inner, s)
         } else {
-            format!("({})/{}+1", inner, stride)
+            format!("({})/{}+1", inner, operand_text(stride))
         }
     }
 }
@@ -1583,7 +1583,7 @@ fn conv_transpose_spatial_dim(
     let scaled = match stride_val {
         Some(1) => apply_offset(spatial_dim, -1),
         Some(s) => format!("({}-1)*{}", spatial_dim, s),
-        None => format!("({}-1)*{}", spatial_dim, stride),
+        None => format!("({}-1)*{}", spatial_dim, operand_text(stride)),
     };
 
     let mut result = scaled;
@@ -1593,7 +1593,7 @@ fn conv_transpose_spatial_dim(
         };
         result = apply_offset(&result, pad);
     } else {
-        result = format!("{}-2*{}", result, padding);
+        result = format!("{}-2*{}", result, operand_text(padding));
     }
     for added in [kernel_size, output_padding] {
         result = match added.parse::<isize>() {

@@ -74,6 +74,7 @@ pub fn classify_known_function(target: &ResolvedTarget) -> Option<KnownFunction>
             "take_along_axis" => Some(KnownFunction::TakeAlongAxis),
             "put_along_axis" => Some(KnownFunction::PutAlongAxis),
             "nonzero" => Some(KnownFunction::Nonzero),
+            "flatnonzero" => Some(KnownFunction::FlatNonzero),
             "argwhere" => Some(KnownFunction::Argwhere),
             "searchsorted" => Some(KnownFunction::SearchSorted),
             "extract" => Some(KnownFunction::Extract),
@@ -814,7 +815,7 @@ fn has_variadic_dim(shape: &[String]) -> bool {
 
 /// The index in `shape` of the axis `axis`, when no variadic dim is between it
 /// and the end that `axis` counts from.
-fn fixed_axis(shape: &[String], axis: isize) -> Option<usize> {
+pub(crate) fn fixed_axis(shape: &[String], axis: isize) -> Option<usize> {
     let at = if axis < 0 { shape.len().checked_add_signed(axis)? } else { axis as usize };
     match shape.iter().position(|dim| is_variadic_dim(dim)) {
         Some(variadic) if axis < 0 => (at > variadic).then_some(at),
@@ -825,7 +826,7 @@ fn fixed_axis(shape: &[String], axis: isize) -> Option<usize> {
 
 /// The index in `shape` of the new axis of a stack at `axis`, on the same terms
 /// as `fixed_axis`.
-fn stack_axis(shape: &[String], axis: isize) -> Option<usize> {
+pub(crate) fn stack_axis(shape: &[String], axis: isize) -> Option<usize> {
     let variadic = shape.iter().position(|dim| is_variadic_dim(dim))?;
     if axis < 0 {
         (shape.len() + 1).checked_add_signed(axis).filter(|at| *at > variadic)
@@ -1111,11 +1112,83 @@ pub fn apply_known_function(
     args: &[CallArgument],
     shapes: &dyn ShapeLookup,
 ) -> Result<Option<Vec<String>>, String> {
-    let result = apply_known_rule(function, args, shapes);
+    let result = over_variadic(shapes, |shapes| apply_known_rule(function, args, shapes));
     match &result {
         Ok(Some(shape)) if shape.iter().any(|dim| dim.contains(UNPROVEN_DIM)) => Ok(None),
         _ => result,
     }
+}
+
+/// Records the names that a rule reads with a variadic dim, and gives `fixed`
+/// in place of them.
+struct VariadicLookup<'a> {
+    inner: &'a dyn ShapeLookup,
+    seen: std::cell::RefCell<Vec<String>>,
+    fixed: HashMap<String, Vec<String>>,
+}
+
+impl ShapeLookup for VariadicLookup<'_> {
+    fn shape(&self, name: &str) -> Option<&Vec<String>> {
+        let shape = self.inner.shape(name)?;
+        if !has_variadic_dim(shape) {
+            return Some(shape);
+        }
+        self.seen.borrow_mut().push(name.to_string());
+        Some(self.fixed.get(name).unwrap_or(shape))
+    }
+
+    fn tuple(&self, name: &str) -> Option<TupleItems> {
+        self.inner.tuple(name)
+    }
+}
+
+/// The result of `rule`, which counts a variadic dim (`*b`, `...`) as one axis.
+/// It is proven only when no axis and two axes in place of the variadic dim
+/// give the same result, or fail at run time. A dim that mixes the variadic dim
+/// with others (`*b*n`) is `UNKNOWN_DIM`.
+fn over_variadic(
+    shapes: &dyn ShapeLookup,
+    rule: impl Fn(&dyn ShapeLookup) -> Result<Option<Vec<String>>, String>,
+) -> Result<Option<Vec<String>>, String> {
+    let mut lookup = VariadicLookup { inner: shapes, seen: Default::default(), fixed: HashMap::new() };
+    let result = rule(&lookup);
+    let seen = std::mem::take(lookup.seen.get_mut());
+    let mut output = match result {
+        Ok(Some(output)) if !seen.is_empty() => output,
+        result => return result,
+    };
+    let shape_of = |name: &String| shapes.shape(name).into_iter().flatten();
+    let tokens: Vec<&String> = seen.iter().flat_map(shape_of).filter(|dim| is_variadic_dim(dim)).collect();
+    let expanded = |shape: &[String], axes: usize| -> Vec<String> {
+        let axes_of = |dim: &String| -> Vec<String> {
+            if !tokens.contains(&dim) {
+                return vec![dim.clone()];
+            }
+            (0..axes).map(|axis| format!("v{axis}__{}", dim.trim_matches(['#', '*', '.']))).collect()
+        };
+        shape.iter().flat_map(axes_of).collect()
+    };
+    for dim in &mut output {
+        if !tokens.contains(&&*dim) && tokens.iter().any(|token| dim.contains(token.trim_start_matches('#'))) {
+            *dim = UNKNOWN_DIM.to_string();
+        }
+    }
+    for axes in [0, 2] {
+        lookup.fixed = seen.iter().map(|name| (name.clone(), expanded(shapes.shape(name).map_or(&[], Vec::as_slice), axes))).collect();
+        let want = expanded(&output, axes);
+        let same = match rule(&lookup) {
+            Ok(Some(got)) => {
+                got.len() == want.len()
+                    && got.iter().zip(&want).all(|(got, want)| want == UNKNOWN_DIM || dims_canonically_equal(got, want))
+            }
+            Ok(None) => false,
+            Err(_) => true,
+        };
+        if !same {
+            return Ok(None);
+        }
+    }
+    Ok(Some(output))
 }
 
 fn apply_known_rule(
@@ -1328,6 +1401,9 @@ fn apply_known_rule(
             Ok(positional_arg_values(args).get(1).and_then(|name| shapes.shape(name)).cloned())
         }
         KnownFunction::Argwhere => apply_known_argwhere(args, shapes),
+        KnownFunction::FlatNonzero => {
+            Ok(first_array_arg_shape(args, shapes).and_then(|(input, _)| Some(vec![nonzero_dim(input, args)?])))
+        }
         // `(hist, bin_edges)`: a tuple, not one array.
         KnownFunction::Histogram | KnownFunction::Histogram2d | KnownFunction::TorchSort => Ok(None),
         KnownFunction::Cov => apply_known_cov(args, shapes),
@@ -2354,9 +2430,16 @@ fn apply_known_transpose(
     };
     let rank = input_shape.len();
 
-    let axes = nth_positional_or_keyword(args, 1, &["axes", "axis", "dims", "permutation"])
-        .and_then(parse_axis_list)
-        .unwrap_or_else(|| (0..rank).rev().map(|axis| axis as isize).collect());
+    let axes = match nth_positional_or_keyword(args, 1, &["axes", "axis", "dims", "permutation"]) {
+        None => None,
+        Some(text) if text.trim() == "None" => None,
+        Some(text) => match parse_axis_list(text) {
+            Some(axes) => Some(axes),
+            // Axes that the file does not prove.
+            None => return Ok(None),
+        },
+    };
+    let axes = axes.unwrap_or_else(|| (0..rank).rev().map(|axis| axis as isize).collect());
     if axes.len() != rank {
         return Err(format!(
             "transpose of '{}' (rank {}) expected {} axes, got {}",
@@ -2462,9 +2545,11 @@ fn apply_known_moveaxis(
     let mut order = (0..rank)
         .filter(|axis| !source.contains(axis))
         .collect::<Vec<_>>();
-    for (src, dst) in source.iter().zip(destination.iter()) {
-        let insert_at = (*dst).min(order.len());
-        order.insert(insert_at, *src);
+    // As numpy does: from the lowest destination on.
+    let mut moves: Vec<(usize, usize)> = destination.into_iter().zip(source).collect();
+    moves.sort_unstable();
+    for (dst, src) in moves {
+        order.insert(dst.min(order.len()), src);
     }
 
     Ok(Some(
@@ -3602,12 +3687,8 @@ fn apply_known_diag(
     let Some((_input_name, input_shape)) = first_array_arg_shape(args, shapes) else {
         return Ok(None);
     };
-    let offset = match nth_positional_or_keyword(args, 1, &["k", "diagonal"]) {
-        None => 0,
-        Some(k) => match k.trim().parse::<isize>() {
-            Ok(k) => k,
-            Err(_) => return Ok(None),
-        },
+    let Some(offset) = nth_positional_or_keyword(args, 1, &["k", "diagonal"]).map_or(Some(0), parse_axis) else {
+        return Ok(None);
     };
     match input_shape.as_slice() {
         [n] if offset == 0 => Ok(Some(vec![n.clone(), n.clone()])),
@@ -3615,14 +3696,7 @@ fn apply_known_diag(
             let size = add_to_dim(n, offset.unsigned_abs() as isize);
             Ok(Some(vec![size.clone(), size]))
         }
-        [m, n] if offset == 0 => Ok(Some(vec![numeric_min_dim(m, n)])),
-        [m, n] => {
-            let (Ok(m), Ok(n)) = (m.parse::<isize>(), n.parse::<isize>()) else {
-                return Ok(None);
-            };
-            let size = if offset >= 0 { m.min(n - offset) } else { (m + offset).min(n) };
-            Ok(Some(vec![size.max(0).to_string()]))
-        }
+        [m, n] => Ok(diagonal_dim(m, n, offset).map(|size| vec![size])),
         _ => Err(format!(
             "diag expects rank 1 or 2, got rank {}",
             input_shape.len()
@@ -3630,41 +3704,58 @@ fn apply_known_diag(
     }
 }
 
+/// The length of the diagonal `offset` of an `m` by `n` matrix. `None` for an
+/// offset on a dim that is no integer.
+fn diagonal_dim(m: &str, n: &str, offset: isize) -> Option<String> {
+    if offset == 0 {
+        return Some(numeric_min_dim(m, n));
+    }
+    let (m, n) = (m.parse::<isize>().ok()?, n.parse::<isize>().ok()?);
+    let size = if offset > 0 { m.min(n.checked_sub(offset)?) } else { m.checked_add(offset)?.min(n) };
+    Some(size.max(0).to_string())
+}
+
+/// The two axes of `diagonal(a, offset=0, axis1=0, axis2=1)` and `trace`, the
+/// torch names `dim1` and `dim2` included. `None` when one is no integer.
+fn diagonal_axes(args: &[CallArgument], rank: usize, context: &str) -> Result<Option<(usize, usize)>, String> {
+    if rank < 2 {
+        return Err(format!("{context} expects rank >= 2, got rank {rank}"));
+    }
+    let first = axis_at(args, 2, &["axis1", "dim1"], Some("0"), rank, context)?;
+    let second = axis_at(args, 3, &["axis2", "dim2"], Some("1"), rank, context)?;
+    Ok(first.zip(second).filter(|(first, second)| first != second))
+}
+
+/// `shape` without the axes `first` and `second`.
+fn without_two_axes(shape: &[String], first: usize, second: usize) -> Vec<String> {
+    let kept = shape.iter().enumerate().filter(|(axis, _)| *axis != first && *axis != second);
+    kept.map(|(_, dim)| dim.clone()).collect()
+}
+
 fn apply_known_diagonal(
     args: &[CallArgument],
     shapes: &dyn ShapeLookup,
 ) -> Result<Option<Vec<String>>, String> {
-    let Some((_input_name, input_shape)) = first_array_arg_shape(args, shapes) else {
+    let Some((_, input_shape)) = first_array_arg_shape(args, shapes) else {
         return Ok(None);
     };
-    if input_shape.len() < 2 {
-        return Err(format!(
-            "diagonal expects rank >= 2, got rank {}",
-            input_shape.len()
-        ));
-    }
-    let mut output = input_shape[..input_shape.len() - 2].to_vec();
-    output.push(numeric_min_dim(
-        &input_shape[input_shape.len() - 2],
-        &input_shape[input_shape.len() - 1],
-    ));
-    Ok(Some(output))
+    let Some((first, second)) = diagonal_axes(args, input_shape.len(), "diagonal")? else {
+        return Ok(None);
+    };
+    let offset = nth_positional_or_keyword(args, 1, &["offset"]).map_or(Some(0), parse_axis);
+    let size = offset.and_then(|offset| diagonal_dim(&input_shape[first], &input_shape[second], offset));
+    Ok(size.map(|size| [without_two_axes(input_shape, first, second), vec![size]].concat()))
 }
 
 fn apply_known_trace(
     args: &[CallArgument],
     shapes: &dyn ShapeLookup,
 ) -> Result<Option<Vec<String>>, String> {
-    let Some((_input_name, input_shape)) = first_array_arg_shape(args, shapes) else {
+    let Some((_, input_shape)) = first_array_arg_shape(args, shapes) else {
         return Ok(None);
     };
-    if input_shape.len() < 2 {
-        return Err(format!(
-            "trace expects rank >= 2, got rank {}",
-            input_shape.len()
-        ));
-    }
-    Ok(Some(input_shape[..input_shape.len() - 2].to_vec()))
+    let axes = diagonal_axes(args, input_shape.len(), "trace")?;
+    Ok(axes.map(|(first, second)| without_two_axes(input_shape, first, second)))
 }
 
 fn apply_known_take(
@@ -4469,7 +4560,7 @@ pub fn apply_known_reduction(
     args: &[CallArgument],
     shapes: &dyn ShapeLookup,
 ) -> Result<Option<Vec<String>>, String> {
-    apply_known_rule(&TORCH_REDUCTION, args, shapes)
+    apply_known_function(&TORCH_REDUCTION, args, shapes)
 }
 
 /// The numpy signature of a reduction: `(a, axis, dtype, out, keepdims)` for
@@ -5952,10 +6043,20 @@ fn apply_known_argwhere(
     let Some((input_name, input_shape)) = first_array_arg_shape(args, shapes) else {
         return Ok(None);
     };
-    Ok(Some(vec![
-        format!("nonzero({input_name})"),
-        input_shape.len().to_string(),
-    ]))
+    Ok(nonzero_dim(input_name, args).map(|count| vec![count, input_shape.len().to_string()]))
+}
+
+/// The count of the nonzero items of `input`: the `size=` of jax, else free.
+/// `None` for a size that is no integer and no name.
+fn nonzero_dim(input: &str, args: &[CallArgument]) -> Option<String> {
+    let size = args.iter().find_map(|arg| match arg {
+        CallArgument::Keyword { name, value } if name == "size" => Some(value.trim()),
+        _ => None,
+    });
+    match size {
+        None | Some("None") => Some(format!("nonzero({input})")),
+        Some(size) => (is_named_size(size) || size.parse::<u64>().is_ok()).then(|| size.to_string()),
+    }
 }
 
 fn apply_known_cross(
@@ -6194,7 +6295,7 @@ fn apply_known_singular_values(args: &[CallArgument], shapes: &dyn ShapeLookup) 
 
 /// The arrays of a call that returns a tuple, numpy semantics (`torch` for a
 /// torch call): `svd`, `qr`, `eig`/`eigh`, `slogdet`, `lstsq`, `meshgrid`,
-/// `histogram`, `histogram2d`. `None` when an option is no literal the rule
+/// `histogram`, `histogram2d`, `nonzero`. `None` when an option is no literal the rule
 /// reads, or the options make the call return one array. An item that depends
 /// on the data is `None`: the residuals of `lstsq`, and its rank and singular
 /// values in torch, where the driver decides them.
@@ -6216,6 +6317,10 @@ pub fn tuple_outputs(
     };
     let count = |value: &str| value.trim().parse::<u64>().ok().filter(|count| *count > 0);
     match known {
+        KnownFunction::Nonzero => {
+            let (input, shape) = first_array_arg_shape(args, shapes).filter(|(_, shape)| !has_variadic_dim(shape))?;
+            Some(vec![Some(vec![nonzero_dim(input, args)?]); shape.len()])
+        }
         KnownFunction::Meshgrid => {
             if !only_keywords(args, &["indexing", "sparse", "copy"])
                 || !flag_unset(args, usize::MAX, "sparse")
@@ -6654,6 +6759,10 @@ pub fn apply_known_topk_shape(
     args: &[CallArgument],
     shapes: &dyn ShapeLookup,
 ) -> Result<Option<Vec<String>>, String> {
+    over_variadic(shapes, |shapes| topk_shape(args, shapes))
+}
+
+fn topk_shape(args: &[CallArgument], shapes: &dyn ShapeLookup) -> Result<Option<Vec<String>>, String> {
     let Some((_, input_shape)) = first_array_arg_shape(args, shapes) else {
         return Ok(None);
     };
@@ -6692,12 +6801,8 @@ pub fn apply_known_topk_shape(
 }
 
 /// `torch.kthvalue(input, k, dim=-1, keepdim=False)` / `x.kthvalue(k,
-/// dim=-1, keepdim=False)` — `values`/`indices` share the shape of a plain
-/// single-axis reduction over `dim` (like `max`/`min`); `k` itself only
-/// picks *which* element, not the shape. Re-synthesizes `(input, dim=..,
-/// keepdim=..)` — dropping `k` — and reuses [`apply_known_reduction`],
-/// since `k` sits at the position a normal reduction call would expect the
-/// axis to be.
+/// dim=-1, keepdim=False)`: `values` and `indices` have the shape of a
+/// reduction over `dim`.
 pub fn apply_known_kthvalue_shape(
     args: &[CallArgument],
     shapes: &dyn ShapeLookup,
@@ -6705,19 +6810,13 @@ pub fn apply_known_kthvalue_shape(
     let Some(input_name) = first_array_arg(args) else {
         return Ok(None);
     };
-    let mut synthesized = vec![CallArgument::Positional {
-        value: input_name.to_string(),
-    }];
-    if let Some(dim) = nth_positional_or_keyword(args, 2, &["dim"]) {
-        synthesized.push(CallArgument::Keyword {
-            name: "dim".to_string(),
-            value: dim.to_string(),
-        });
-    }
-    synthesized.extend(args.iter().filter(|arg| {
-        matches!(arg, CallArgument::Keyword { name, .. } if name == "keepdim" || name == "keepdims")
-    }).cloned());
-    apply_known_reduction(&synthesized, shapes)
+    let keyword = |name: &str, value: &str| CallArgument::Keyword { name: name.to_string(), value: value.to_string() };
+    let reduction = [
+        CallArgument::Positional { value: input_name.to_string() },
+        keyword("dim", nth_positional_or_keyword(args, 2, &["dim"]).unwrap_or("-1")),
+        keyword("keepdim", nth_positional_or_keyword(args, 3, &["keepdim"]).unwrap_or("False")),
+    ];
+    apply_known_reduction(&reduction, shapes)
 }
 
 /// `torch.unbind(input, dim=0)` / `x.unbind(dim=0)` — removes `dim`,

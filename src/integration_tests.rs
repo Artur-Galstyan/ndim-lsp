@@ -16886,6 +16886,306 @@ def run(params, x: Float[Array, "b t 8"]):
         assert_eq!(probe(&method, "r"), (None, 0));
     }
 
+    /// The findings of the attack audit. Each expected shape is the shape that the
+    /// real library gives (`oracle/check.py` runs these sources).
+    #[test]
+    fn attack_audit_arguments() {
+        let head = "import numpy as np\nimport jax\nimport jax.numpy as jnp\nimport torch\nfrom jaxtyping import Array, Float\n\npair = (0, 1)\n\ndef order():\n    return (0, 1, 2)\n\n";
+        let t = "x: Float[torch.Tensor, \"n d\"]";
+        let t3 = "x: Float[torch.Tensor, \"a b c\"]";
+        let n3 = "x: Float[np.ndarray, \"a b c\"]";
+        let j3 = "x: Float[Array, \"a b c\"]";
+        let j = "x: Float[Array, \"n d\"]";
+        let two = "x: Float[torch.Tensor, \"n d\"], y: Float[torch.Tensor, \"n d\"]";
+        let sized = "x: Float[np.ndarray, \"7 5\"]";
+        let cases: &[(&str, &str, Option<&[&str]>)] = &[
+            // `kthvalue(input, k, dim=-1, keepdim=False)`.
+            (t, "torch.kthvalue(x, 2)[0]", Some(&["n"])),
+            (t, "x.kthvalue(2).values", Some(&["n"])),
+            (t, "torch.kthvalue(x, 2, 1, True)[0]", Some(&["n", "1"])),
+            (t, "x.kthvalue(2, 0, True).indices", Some(&["1", "d"])),
+            (t, "x.kthvalue(2, dim=0, keepdim=True)[1]", Some(&["1", "d"])),
+            ("x: Float[torch.Tensor, \"n d\"], keep: bool", "x.kthvalue(2, 0, keep)[0]", None),
+            // Two tensors give one tensor, and `[0]` is a row.
+            (two, "torch.max(x, y)[0]", Some(&["d"])),
+            (two, "torch.min(x, y)[-1]", Some(&["d"])),
+            (two, "torch.max(x, 1)[0]", Some(&["n"])),
+            // `offset`, `axis1=0`, `axis2=1`.
+            (sized, "np.diagonal(x, 1)", Some(&["4"])),
+            (sized, "np.diagonal(x, offset=-3)", Some(&["4"])),
+            (sized, "x.diagonal(2)", Some(&["3"])),
+            (sized, "np.diagonal(x, 1, 1, 0)", Some(&["5"])),
+            (n3, "np.diagonal(x)", Some(&["c", "min(a,b)"])),
+            (n3, "np.diagonal(x, 0, 1, 2)", Some(&["a", "min(b,c)"])),
+            (n3, "np.diagonal(x, 1)", None),
+            (n3, "np.trace(x)", Some(&["c"])),
+            (n3, "np.trace(x, axis1=1, axis2=2)", Some(&["a"])),
+            (j3, "jnp.diagonal(x, axis1=0, axis2=2)", Some(&["b", "min(a,c)"])),
+            (j3, "jnp.trace(x, 0, 1, 2)", Some(&["a"])),
+            (t3, "torch.diagonal(x)", Some(&["c", "min(a,b)"])),
+            (t3, "torch.diagonal(x, dim1=0, dim2=2)", Some(&["b", "min(a,c)"])),
+            (t3, "x.diagonal(dim1=-2, dim2=-1)", Some(&["a", "min(b,c)"])),
+            // Axes that are there and not proven are not the reverse.
+            (j3, "x.transpose(pair + (2,))", None),
+            (j3, "x.transpose(*pair, 2)", None),
+            (j3, "jnp.transpose(x, order())", None),
+            (n3, "np.transpose(x, tuple([0, 1, 2]))", None),
+            (t3, "x.permute(*pair, 2)", None),
+            (j3, "jnp.transpose(x, axes=None)", Some(&["c", "b", "a"])),
+            (n3, "x.transpose(None)", Some(&["c", "b", "a"])),
+            (j3, "jnp.transpose(x, axes=[1, 2, 0])", Some(&["b", "c", "a"])),
+            (n3, "np.moveaxis(x, (0, 2), (1, 0))", Some(&["c", "a", "b"])),
+            (j3, "jnp.moveaxis(x, (2, 0), (0, 2))", Some(&["c", "b", "a"])),
+            (j3, "jnp.moveaxis(x, [0, 1], [2, 0])", Some(&["b", "c", "a"])),
+            // `size=` of jax is the count.
+            (j, "jnp.argwhere(x, size=3)", Some(&["3", "2"])),
+            (j, "jnp.argwhere(x, size=x.shape[0])", Some(&["n", "2"])),
+            (j, "jnp.argwhere(x, size=None)", Some(&["nonzero(x)", "2"])),
+            (j, "jnp.flatnonzero(x, size=4)", Some(&["4"])),
+            (j, "jnp.nonzero(x, size=3)[0]", Some(&["3"])),
+            (j, "jnp.where(x, size=3, fill_value=0)[1]", Some(&["3"])),
+        ];
+        for (params, value, want) in cases {
+            let source = format!("{head}def f({params}):\n    r = {value}\n    return r\n");
+            assert_eq!(probe(&source, "r"), (want.map(shape), 0), "{value}");
+        }
+        for (params, value, want) in [
+            // One array of numpy or jax unpacks to its rows.
+            ("x: Float[Array, \"2 m\"]", "x.max(1)", None),
+            ("x: Float[np.ndarray, \"2 m\"]", "x.max(1)", None),
+            ("x: Float[Array, \"2 m\"]", "x.sort(1)", None),
+            ("x: Float[torch.Tensor, \"2 m\"]", "x.max(1)", Some(vec!["2"])),
+            ("x: Float[torch.Tensor, \"2 m\"]", "x.kthvalue(1, 1, True)", Some(vec!["2", "1"])),
+            ("x: Float[Array, \"2 m\"]", "jnp.nonzero(x, size=3)", Some(vec!["3"])),
+            ("x: Float[Array, \"2 m\"]", "jnp.where(x, size=3)", Some(vec!["3"])),
+        ] {
+            let source = format!("{head}def f({params}):\n    r, s = {value}\n    return r\n");
+            assert_eq!(probe(&source, "r"), (want.map(|dims| shape(&dims)), 0), "{value}");
+        }
+    }
+
+    /// A variadic dim stands for any number of axes, also for none and for two.
+    #[test]
+    fn attack_audit_variadic_dims() {
+        let cases: &[(&str, &str, Option<&[&str]>)] = &[
+            ("*b n d", "x.sum(axis=0)", None),
+            ("*b n d", "x.sum(axis=1)", None),
+            ("*b n d", "x.sum(axis=-1)", Some(&["*b", "n"])),
+            ("*b n d", "x.sum(axis=(-1, -2), keepdims=True)", Some(&["*b", "1", "1"])),
+            ("*b n d", "x.sum(axis=-3)", None),
+            ("*b", "x.mean(keepdims=True)", None),
+            ("... d", "x.max(axis=(0, -1))", None),
+            ("n *b d", "x.sum(axis=0)", Some(&["*b", "d"])),
+            ("n *b d", "jnp.moveaxis(x, 0, -1)", Some(&["*b", "d", "n"])),
+            ("n *b d", "jnp.moveaxis(x, 1, 0)", None),
+            ("*b d", "x.reshape(-1, d)", None),
+            ("*b d", "x.T", None),
+            ("*b d", "jax.nn.softmax(x, axis=0)", Some(&["*b", "d"])),
+            ("*b d", "jnp.sort(x, axis=0)", Some(&["*b", "d"])),
+            ("*b d", "jnp.rot90(x[..., None])", None),
+            ("*b n d", "jnp.rot90(x, 1, (-2, -1))", Some(&["*b", "d", "n"])),
+            ("*b d", "jax.vmap(lambda e: e.sum())(x)", None),
+            ("... d", "jax.vmap(lambda e: e[:1])(x)", None),
+            ("n *b d", "jax.vmap(lambda e: e * 2)(x)", Some(&["n", "*b", "d"])),
+            ("*b d", "jax.vmap(lambda e: e.sum(), in_axes=-1)(x)", Some(&["d"])),
+            ("n *b d", "jax.vmap(lambda e: e * 2, out_axes=2)(x)", None),
+        ];
+        for (dims, value, want) in cases {
+            let source = format!("import jax\nimport jax.numpy as jnp\nfrom jaxtyping import Array, Float\n\ndef f(x: Float[Array, \"{dims}\"]):\n    r = {value}\n    return r\n");
+            assert_eq!(probe(&source, "r"), (want.map(shape), 0), "{dims}: {value}");
+        }
+    }
+
+    /// The shapes of the hints of `source` by name, the last one first.
+    fn assert_hints(source: &str, wants: &[(&str, Option<&[&str]>)]) {
+        let analysis = analyze(source);
+        assert!(analysis.errors.is_empty(), "{:?}", analysis.errors);
+        for (name, want) in wants {
+            let found = analysis.assignment_shapes.iter().rev().find(|hint| hint.name == *name).map(|hint| hint.shape.clone());
+            assert_eq!(found, want.map(shape), "{name}");
+        }
+    }
+
+    #[test]
+    fn attack_audit_layers_and_loops() {
+        let torch = r#"import torch
+import torch.nn as nn
+from jaxtyping import Float
+
+
+def conv_block(i, o, k=3):
+    return nn.Sequential(nn.Conv2d(i, o, k, 1, k // 2), nn.ReLU())
+
+
+class M(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.f = conv_block(3, 8)
+
+    def forward(self, x: Float[torch.Tensor, "n 3 h w"]):
+        a = self.f(x)
+        return a
+
+
+def direct(x: Float[torch.Tensor, "n 3 h w"], p: int):
+    b = nn.Conv2d(3, 8, 3, padding=p * 2 - 3)(x)
+    c = nn.Conv2d(3, 8, p + 1, padding=1)(x)
+    d = nn.ConvTranspose2d(3, 8, p + 1, stride=p - 1, padding=p - 1)(x)
+    return b
+
+
+def shrinking(x: Float[torch.Tensor, "n d"]):
+    m = x.shape[0]
+    k = x.shape[1]
+    while m > 2:
+        p = torch.zeros(m, 3)
+        q = torch.zeros(k, 3)
+        m -= 1
+    return p
+
+
+def growing(x: Float[torch.Tensor, "n d"]):
+    for _ in range(2):
+        m = x.shape[0]
+        s = torch.zeros(m, 3)
+        m = m + 1
+    return s
+"#;
+        assert_hints(torch, &[
+            ("a", Some(&["n", "8", "h+2*(3 // 2)-3+1", "w+2*(3 // 2)-3+1"])),
+            ("b", Some(&["n", "8", "h+2*(p * 2 - 3)-3+1", "w+2*(p * 2 - 3)-3+1"])),
+            ("c", Some(&["n", "8", "h+2-(p + 1)+1", "w+2-(p + 1)+1"])),
+            ("d", Some(&["n", "8", "(h-1)*(p - 1)-2*(p - 1)+p + 1", "(w-1)*(p - 1)-2*(p - 1)+p + 1"])),
+            ("p", Some(&["?", "3"])),
+            ("q", Some(&["d", "3"])),
+            ("s", Some(&["n", "3"])),
+        ]);
+        let flax = r#"import jax
+import flax.linen as nn
+from jaxtyping import Array, Float
+
+
+class A(nn.Module):
+    @nn.compact
+    def __call__(self, x: Float[Array, "n t d"]):
+        a = nn.MultiHeadDotProductAttention(num_heads=1, out_features=None)(x)
+        b = nn.MultiHeadDotProductAttention(num_heads=1, out_features=6)(x)
+        return a
+
+
+def run(x: Float[Array, "n t d"]):
+    y, _ = A().init_with_output(jax.random.PRNGKey(0), x)
+    return y
+"#;
+        assert_hints(flax, &[("a", Some(&["n", "t", "d"])), ("b", Some(&["n", "t", "6"]))]);
+        // `n-1` assumes an axis with an item, as `x[1:]` does.
+        let line = |stop: &str| format!("import jax.numpy as jnp\nfrom jaxtyping import Array, Float\n\ndef f(x: Float[Array, \"n d\"]):\n    r = jnp.arange({stop})\n    return r\n");
+        assert_eq!(probe(&line("x.shape[0] - 1"), "r"), (Some(shape(&["n-1"])), 0));
+        assert_eq!(probe(&line("x.shape[0]"), "r"), (Some(shape(&["n"])), 0));
+    }
+
+    #[test]
+    fn attack_audit_calls() {
+        let source = r#"import jax.numpy as jnp
+from jaxtyping import Array, Float
+
+
+class Cfg:
+    n = 4
+
+
+def helper(x, n=3):
+    return jnp.zeros((x.shape[0], n))
+
+
+def flat(x, n):
+    return x.reshape(n, -1)
+
+
+def both(x, n):
+    return x, jnp.ones((n, 2))
+
+
+def sized(x, n):
+    return jnp.zeros(n)
+
+
+def local(x, k):
+    b = k * 2
+    return jnp.zeros((x.shape[0], b))
+
+
+def fielded(x, cfg):
+    return jnp.zeros((x.shape[0], cfg.n))
+
+
+def gen(x):
+    yield x.T
+    yield x.T
+    return x, x
+
+
+def one(x):
+    y = yield x.T
+    return x
+
+
+def no_gen(x):
+    def inner():
+        yield 1
+    return x, x
+
+
+def caller(x: Float[Array, "n b"], w: int):
+    left_out = helper(x)
+    keyword = helper(x, n=4)
+    shaped = helper(x, x.shape[1])
+    named = helper(x, n=x.shape[1])
+    free = helper(x, w)
+    k = x.shape[1]
+    held = helper(x, k)
+    more = helper(x, k + 1)
+    kw = {"n": 6}
+    spread = helper(x, **kw)
+    turned = flat(x, x.shape[1])
+    same, ones = both(x, 6)
+    shape_of = sized(x, (3, 4))
+    own = local(x, 4)
+    field = fielded(x, Cfg())
+    g1, g2 = gen(x)
+    g3 = one(x)
+    g4, g5 = no_gen(x)
+    return left_out
+
+
+def hidden(x: Float[Array, "n b"]):
+    b = jnp.zeros((4, 5))
+    z = helper(x, x.shape[1])
+    return z
+"#;
+        assert_hints(source, &[
+            ("left_out", Some(&["n", "3"])),
+            ("keyword", Some(&["n", "4"])),
+            ("shaped", Some(&["n", "b"])),
+            ("named", Some(&["n", "b"])),
+            ("free", Some(&["n", "w"])),
+            ("held", Some(&["n", "b"])),
+            ("more", Some(&["n", "?"])),
+            ("spread", Some(&["n", "?"])),
+            ("turned", Some(&["b", "n"])),
+            ("same", Some(&["n", "b"])),
+            ("ones", Some(&["6", "2"])),
+            ("shape_of", None),
+            ("own", Some(&["n", "?"])),
+            ("field", Some(&["n", "?"])),
+            ("g1", None),
+            ("g2", None),
+            ("g3", None),
+            ("g4", Some(&["n", "b"])),
+            ("z", Some(&["n", "b"])),
+        ]);
+    }
+
     /// Each expected shape here is the shape that the real library gives
     /// (`oracle/check.py` runs these sources).
     #[test]
@@ -17648,7 +17948,7 @@ def pairs(x: Float[Tensor, "b n"], m: Float[np.ndarray, "b n"]):
                     ("s7", Some(&["b"])),
                     ("s8", Some(&["b", "2"])),
                     ("s9", Some(&["2", "n"])),
-                    ("s11", None),
+                    ("s11", Some(&["n"])),
                     ("s12", None),
                 ],
             ),

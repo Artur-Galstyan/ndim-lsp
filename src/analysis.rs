@@ -10,7 +10,7 @@ use crate::known_functions::{
     parse_shape_value,
     apply_known_function, apply_known_kthvalue_shape,
     apply_known_reduction, apply_known_topk_shape, apply_method_call, classify_known_function,
-    joins_variadic_shape,
+    fixed_axis, joins_variadic_shape, stack_axis,
     classify_method_call, compute_array_split_shapes, compute_chunk_shapes,
     compute_einops_pack_shape, compute_fixed_axis_split_shapes, compute_split_shapes,
     compute_torch_split_shapes,
@@ -959,7 +959,7 @@ impl<'a> ShapeCtx<'a> {
         let scope = find_callee_scope(text(callee)?, call.start_byte(), self.links, self.scopes)?;
         let function = self.scope_function_nodes[scope].filter(|_| !self.is_transformed(scope))?;
         let source = text(function)?;
-        if source.starts_with("async") || source.contains("yield") {
+        if source.starts_with("async") {
             return None;
         }
         let body = function.child_by_field_name("body")?;
@@ -1726,7 +1726,8 @@ impl<'a> ShapeCtx<'a> {
         std::iter::once(source).chain(texts.filter(|_| named)).any(|text| {
             text.contains("-1")
                 && variables(text).any(|name| {
-                    self.is_annotation_symbol(name) && !self.scalar_dims.contains_key(&(scope_idx, name.to_string()))
+                    let key = (scope_idx, name.to_string());
+                    self.is_annotation_symbol(name) && !self.scalar_dims.contains_key(&key) && !self.call_defaults.contains_key(&key)
                 })
         })
     }
@@ -2231,7 +2232,8 @@ fn shape_of_attribute(node: Node, ctx: &mut ShapeCtx) -> Option<Vec<String>> {
     // rank >= 2.
     if field == "T" {
         let mut shape = shape_of_expression(obj, ctx)?;
-        if shape.is_empty() {
+        // The axes of a variadic dim are reversed too.
+        if shape.is_empty() || shape.iter().any(|dim| is_variadic_dim(dim)) {
             return None;
         }
         shape.reverse();
@@ -2295,7 +2297,10 @@ fn tuple_element(node: Node, value: Node, ctx: &mut ShapeCtx) -> Option<Option<V
             let len = ctx.tuple_carries.get(&(scope_idx, name.to_string())).copied().unwrap_or(0);
             return Some(tuple_index(node, value, len, ctx.text).map(|_| element));
         }
-        "call" if is_torch_pair_call(value, ctx) => torch_pair_items(value, scope_idx, ctx),
+        "call" if is_torch_pair_call(value, ctx) => match elementwise_max_min(value, scope_idx, ctx) {
+            true => return None,
+            false => torch_pair_items(value, scope_idx, ctx),
+        },
         "call" if let Some((known, resolved)) = known_tuple_function(value, ctx) => {
             known_tuple_items(&known, &resolved, value, scope_idx, ctx)
         }
@@ -2329,6 +2334,17 @@ fn is_torch_pair_call(call: Node, ctx: &ShapeCtx) -> bool {
         && func
             .child_by_field_name("object")
             .is_some_and(|object| is_torch_value(object, ctx, &mut Vec::new()))
+}
+
+/// Whether the torch call `call` is `max(x, y)` of two tensors, which gives one
+/// tensor and no pair.
+fn elementwise_max_min(call: Node, scope_idx: usize, ctx: &mut ShapeCtx) -> bool {
+    let is_max_min = call
+        .child_by_field_name("function")
+        .and_then(|function| ctx.text.get(function.byte_range()))
+        .is_some_and(|name| name.ends_with("max") || name.ends_with("min"));
+    // An `int` name has the shape `[]`: it is a `dim`.
+    is_max_min && torch_pair_items(call, scope_idx, ctx).is_none() && shape_of_expression(call, ctx).is_some()
 }
 
 fn torch_pair_items(call: Node, scope_idx: usize, ctx: &mut ShapeCtx) -> Option<Vec<Option<Vec<String>>>> {
@@ -3674,6 +3690,15 @@ fn apply_method_readings(
     }
 }
 
+/// The backend of a method call on an array that nothing else proves.
+/// `.numpy()` makes numpy arrays in a file that imports only torch.
+fn method_backend(ctx: &ShapeCtx) -> FileBackend {
+    match file_backend(ctx.imports.file()) {
+        FileBackend::Torch if *ctx.converts_to_numpy.get_or_init(|| ctx.text.contains(".numpy(")) => FileBackend::Unknown,
+        backend => backend,
+    }
+}
+
 /// `receiver.<method>(args)` by the rule of `known`. An error names `variable`.
 fn shape_of_known_method(
     known: KnownFunction,
@@ -3693,11 +3718,7 @@ fn shape_of_known_method(
     if ctx.infers_from_dim_name(&known, args_node, &args, scope_idx) {
         return ctx.reshape_by_names(receiver, &args, args_node, scope_idx);
     }
-    // `.numpy()` makes numpy arrays in a file that imports only torch.
-    let backend = match file_backend(ctx.imports.file()) {
-        FileBackend::Torch if *ctx.converts_to_numpy.get_or_init(|| ctx.text.contains(".numpy(")) => FileBackend::Unknown,
-        backend => backend,
-    };
+    let backend = method_backend(ctx);
     let result =
         apply_method_call_for_backend(&known, receiver, &args, ctx.imports.file(), backend, &ctx.scope_shapes(scope_idx));
     let shape = ctx.check(result, variable, args_node.range())??;
@@ -4559,6 +4580,9 @@ fn scalar_dim_expr(node: Node, scope_idx: usize, ctx: &ShapeCtx) -> Option<Strin
             }
             let left = scalar_dim_expr(node.child_by_field_name("left")?, scope_idx, ctx)?;
             let right = scalar_dim_expr(node.child_by_field_name("right")?, scope_idx, ctx)?;
+            if [&left, &right].into_iter().any(|side| side == UNKNOWN_DIM) {
+                return Some(UNKNOWN_DIM.to_string());
+            }
             let folded = fold_integers(&format!("({left}){op}({right})")).map(|value| value.to_string());
             folded.or_else(|| match (op, left.parse::<isize>(), right.parse::<isize>()) {
                 // `2 * (d // 2)` is not `2*d//2`.
@@ -4726,7 +4750,9 @@ fn dim_list_text(node: Node, scope_idx: usize, ctx: &ShapeCtx) -> Option<String>
         return None;
     }
     if !matches!(node.kind(), "tuple" | "list") {
-        return scalar_dim_expr(node, scope_idx, ctx).filter(|dim| dim != source);
+        // An argument that is not proven an integer can be a tuple.
+        let open = ctx.call_defaults.get(&(scope_idx, source.to_string())).is_some_and(|value| has_mark(value));
+        return scalar_dim_expr(node, scope_idx, ctx).filter(|dim| !open && dim != source);
     }
     let mut cursor = node.walk();
     let elements: Vec<Node> = node.named_children(&mut cursor).collect();
@@ -5354,7 +5380,8 @@ fn peel_batch_dim(shape: &[String], axis: isize) -> Result<(Vec<String>, String)
     Ok((peeled, batch_dim))
 }
 
-/// Insert a batch dim at position `axis` in the shape.
+/// Insert a batch dim at position `axis` in the shape. `None` when a variadic
+/// dim leaves the position open.
 /// Negative axes count from the right *relative to the shape after
 /// insertion* (numpy `np.insert` semantics). For v1 we clamp the
 /// effective axis to `0..=len`.
@@ -5375,7 +5402,10 @@ fn peel_batch_dim(shape: &[String], axis: isize) -> Result<(Vec<String>, String)
 /// Example: shape = ["m", "k"] (post-peel rank 2), axis = -1
 ///   → effective axis = 2 + (-1) + 1 = 2 → insert at position 2 (end)
 ///   → result = ["m", "k", "B"]
-fn prepend_batch_dim(mut shape: Vec<String>, axis: isize, dim: String) -> Vec<String> {
+fn prepend_batch_dim(mut shape: Vec<String>, axis: isize, dim: String) -> Option<Vec<String>> {
+    if shape.iter().any(|dim| is_variadic_dim(dim)) {
+        stack_axis(&shape, axis)?;
+    }
     let len = shape.len() as isize;
     // Normalise negative axis: -1 means "insert before the last element"
     // which means position len for len elements, or position len-1+1=len.
@@ -5386,7 +5416,7 @@ fn prepend_batch_dim(mut shape: Vec<String>, axis: isize, dim: String) -> Vec<St
         (axis as usize).min(shape.len())
     };
     shape.insert(axis, dim);
-    shape
+    Some(shape)
 }
 
 /// Collect every `function_definition` node in `node`'s subtree, in the
@@ -7468,8 +7498,13 @@ fn tuple_rhs_shapes(
             let torch_pair = match (&known, method, receiver) {
                 (Some(KnownFunction::TorchMaxMin), ..) => Some(("max", None)),
                 (Some(KnownFunction::TorchSort), ..) => Some(("sort", None)),
-                (None, Some("max" | "min"), Some(receiver)) => Some(("max", Some(receiver))),
-                (None, Some("sort"), Some(receiver)) => Some(("sort", Some(receiver))),
+                (None, Some(method @ ("max" | "min" | "sort")), Some(receiver)) => {
+                    // The method of numpy and jax gives one array.
+                    if method_backend(ctx) != FileBackend::Torch && !is_torch_value(receiver, ctx, &mut Vec::new()) {
+                        return expression_rows(rhs, targets, ctx);
+                    }
+                    Some((if method == "sort" { "sort" } else { "max" }, Some(receiver)))
+                }
                 _ => None,
             };
             if let Some((kind, receiver)) = torch_pair {
@@ -7599,22 +7634,6 @@ fn tuple_rhs_shapes(
                 return Some(ctx.check(result, "", args_node.range())??.into_iter().map(Some).collect());
             }
 
-            // `i0, i1, ... = jnp.nonzero(x)` — one 1D output per input
-            // dimension, all sharing the same data-dependent length.
-            if matches!(known, Some(KnownFunction::Nonzero)) {
-                if n_targets == 0 {
-                    return None;
-                }
-                let args = raw_args()?;
-                let input_name = positional_values(&args).next()?;
-                let input_shape = ctx.resolve_shape(input_name, scope_idx)?;
-                if input_shape.len() != n_targets {
-                    return None;
-                }
-                let dim = format!("nonzero({input_name})");
-                return Some(vec![Some(vec![dim]); n_targets]);
-            }
-
             // `packed, ps = einops.pack([...], pattern)` — the packed array
             // gets a real shape (restricted case, see
             // `compute_einops_pack_shape`); `ps` (packed_shapes) is a list
@@ -7675,8 +7694,9 @@ fn tuple_rhs_shapes(
             // `u, s, vt = np.linalg.svd(a, full_matrices=False)`, `q, r = qr(a)`,
             // `w, v = eigh(x.T @ x)`, `x, res, rank, sv = lstsq(a, b)`,
             // `gx, gy = meshgrid(a, b)`, `hist, edges = histogram(x, bins=10)`.
-            if let Some(known) = known.as_ref().filter(|known| is_tuple_function(known)) {
-                return fit_pieces_some(known_tuple_items(known, &resolved, rhs, scope_idx, ctx)?, targets);
+            // `i, j = jnp.nonzero(x)` and `i, j = jnp.where(x)`.
+            if let Some((known, resolved)) = known_tuple_function(rhs, ctx) {
+                return fit_pieces_some(known_tuple_items(&known, &resolved, rhs, scope_idx, ctx)?, targets);
             }
 
             // `values, indices = torch.topk(x, 3)` / `torch.chunk(x, 3)` /
@@ -7839,6 +7859,7 @@ fn user_tuple_items(
             }
             let raw_args = extract_call_arguments(args_node, ctx.text).ok()?;
             let args = resolve_call_args(raw_args, args_node, scope_idx, ctx)?;
+            let args = without_array_names(&args, args_node, scope_idx, ctx);
             let body = apply_seeded_user_tuple(*idx, call.start_byte(), &args, scope_idx, ctx);
             let Some(annotation) = ctx.scopes[*idx].return_items.clone() else {
                 return body;
@@ -8003,6 +8024,7 @@ fn is_tuple_function(known: &KnownFunction) -> bool {
             | KnownFunction::Meshgrid
             | KnownFunction::Histogram
             | KnownFunction::Histogram2d
+            | KnownFunction::Nonzero
     )
 }
 
@@ -8010,8 +8032,21 @@ fn is_tuple_function(known: &KnownFunction) -> bool {
 fn known_tuple_function(call: Node, ctx: &ShapeCtx) -> Option<(KnownFunction, ResolvedTarget)> {
     let func = call.child_by_field_name("function")?;
     let resolved = resolve_call_target(ctx.text.get(func.byte_range())?, ctx.imports.at(func.start_byte()));
-    let known = classify_known_function(&resolved).filter(is_tuple_function)?;
-    Some((known, resolved))
+    let known = classify_known_function(&resolved)?;
+    // `where(x)` is `nonzero(x)`.
+    let known = if matches!(known, KnownFunction::Where) {
+        let args = extract_call_arguments(call.child_by_field_name("arguments")?, ctx.text).ok()?;
+        let rest = args.iter().skip(1).all(|arg| {
+            matches!(arg, CallArgument::Keyword { name, .. } if name == "size" || name == "fill_value")
+        });
+        if !rest || !matches!(args.first(), Some(CallArgument::Positional { .. })) {
+            return None;
+        }
+        KnownFunction::Nonzero
+    } else {
+        known
+    };
+    is_tuple_function(&known).then_some((known, resolved))
 }
 
 /// The items of the tuple that the known `call` returns (`tuple_outputs`),
@@ -8191,6 +8226,10 @@ fn peel_vmap_args<'a>(
                 next.push((*name, shape.clone()));
                 continue;
             };
+            // The position of an axis past a variadic dim is not known.
+            if shape.iter().any(|dim| is_variadic_dim(dim)) && fixed_axis(shape, axis).is_none() {
+                return Ok(None);
+            }
             match peel_batch_dim(shape, axis) {
                 Ok((peeled, dim)) => {
                     if let Some(ref existing) = level_dim {
@@ -8286,7 +8325,10 @@ fn apply_vmap_call_chain(
     // Re-prepend the batch dims, innermost level first.
     let mut output = substituted;
     for (&(_, out_axes), dim) in axes.iter().zip(batch_dims).rev() {
-        output = prepend_batch_dim(output, out_axes, dim);
+        let Some(batched) = prepend_batch_dim(output, out_axes, dim) else {
+            return Ok(None);
+        };
+        output = batched;
     }
 
     Ok(Some(output))
@@ -8620,7 +8662,7 @@ fn batched_lambda(
     let examples = examples.into_iter().map(|(_, shape)| shape).collect();
     let mut output = shape_of_batched_lambda(lambda, scope_idx, examples, ctx)?;
     for (&(_, out_axes), dim) in axes.iter().zip(batch_dims).rev() {
-        output = prepend_batch_dim(output, out_axes, dim);
+        output = prepend_batch_dim(output, out_axes, dim)?;
     }
     Some(output)
 }
@@ -8697,7 +8739,7 @@ fn vmapped_call(
         .collect();
     let mut output = call(&peeled_args, ctx)?;
     for (&(_, out_axes), dim) in axes.iter().zip(batch_dims).rev() {
-        output = prepend_batch_dim(output, out_axes, dim);
+        output = prepend_batch_dim(output, out_axes, dim)?;
     }
     Some(output)
 }
@@ -8959,7 +9001,7 @@ fn apply_inline_vmap_layer_chain(
 
     let mut output = ctx.check(apply_layer_kind(layer, &shape, layer_name, input_name), "", range)??;
     for (&(_, out_axes), dim) in axes.iter().zip(batch_dims).rev() {
-        output = prepend_batch_dim(output, out_axes, dim);
+        output = prepend_batch_dim(output, out_axes, dim)?;
     }
     Some(output)
 }
@@ -9104,11 +9146,27 @@ fn has_transform_decorator(function: Node, text: &str, is_local: &dyn Fn(&str) -
 
 impl ShapeCtx<'_> {
     /// `has_transform_decorator` for the function of scope `callee_idx`.
+    /// So is a generator: a call gives an iterator, not the `return` value.
     fn is_transformed(&self, callee_idx: usize) -> bool {
         let is_local = |name: &str| self.scopes.iter().any(|scope| scope.function_name.as_deref() == Some(name));
-        self.scope_function_nodes[callee_idx]
-            .is_some_and(|function| has_transform_decorator(function, self.text, &is_local))
+        self.scope_function_nodes[callee_idx].is_some_and(|function| {
+            has_transform_decorator(function, self.text, &is_local) || is_generator(function, self.text)
+        })
     }
+}
+
+/// Whether the body of `function` has a `yield` of its own.
+fn is_generator(function: Node, text: &str) -> bool {
+    fn yields(node: Node) -> bool {
+        let mut cursor = node.walk();
+        node.named_children(&mut cursor).any(|child| match child.kind() {
+            "yield" => true,
+            "function_definition" | "class_definition" | "lambda" => false,
+            _ => yields(child),
+        })
+    }
+    text.get(function.byte_range()).is_some_and(|source| source.contains("yield"))
+        && function.child_by_field_name("body").is_some_and(yields)
 }
 
 /// One call of a function of this file.
@@ -9143,6 +9201,7 @@ fn apply_user_function(
     ctx: &mut ShapeCtx,
 ) -> Option<Option<Vec<String>>> {
     let UserCall { name, display, args, args_node, call_byte } = call;
+    let args = &*without_array_names(args, args_node, scope_idx, ctx);
     if ctx.is_transformed(callee_idx) {
         return Some(None);
     }
@@ -9194,6 +9253,28 @@ fn apply_user_function(
         return apply_seeded_user_function(callee_idx, call_byte, args, scope_idx, ctx).map(Some);
     }
     None
+}
+
+/// `args` with a mark on each size that has the name of an array of the caller:
+/// `f(x.shape[1])` for the dim `b` does not pass the array `b`.
+fn without_array_names<'a>(args: &'a [CallArgument], args_node: Node, scope_idx: usize, ctx: &ShapeCtx) -> Cow<'a, [CallArgument]> {
+    let mut args = Cow::Borrowed(args);
+    for at in 0..args.len() {
+        let (CallArgument::Positional { value } | CallArgument::Keyword { value, .. }) = &args[at];
+        let written = args_node.named_child(at as u32).and_then(|node| match node.kind() {
+            "keyword_argument" => node.child_by_field_name("value"),
+            _ => Some(node),
+        });
+        if !has_mark(value)
+            && written.is_some_and(|node| ctx.text.get(node.byte_range()) != Some(value))
+            && written.and_then(|node| scalar_dim_expr(node, scope_idx, ctx)).as_ref() == Some(value)
+            && ctx.resolve_shape(value, scope_idx).is_some_and(|shape| !shape.is_empty())
+        {
+            let (CallArgument::Positional { value } | CallArgument::Keyword { value, .. }) = &mut args.to_mut()[at];
+            value.insert_str(0, FREE_DIM);
+        }
+    }
+    args
 }
 
 fn is_tuple_name(scope: usize, name: &str, ctx: &ShapeCtx) -> bool {
@@ -9538,6 +9619,12 @@ struct SpecializedReturn {
     tuple: Option<Vec<Option<Vec<String>>>>,
 }
 
+impl SpecializedReturn {
+    fn dims_mut(&mut self) -> impl Iterator<Item = &mut String> {
+        self.single.iter_mut().chain(self.tuple.iter_mut().flatten().flatten()).flatten()
+    }
+}
+
 /// This function's own `return` statement expression node(s), not
 /// descending into nested function/class/lambda bodies (a `return` there
 /// belongs to a different scope). Mirrors `collect_bare_return_identifiers`
@@ -9620,12 +9707,62 @@ fn trace_specialized_return(body: Node, callee_idx: usize, ctx: &mut ShapeCtx) -
     }
 }
 
+/// `specialize_callee_call` with the arguments of a call. The body reads a size
+/// parameter by its name, which is right for its hints and means nothing in the
+/// caller. When the result has such a name, the body runs once more, with no
+/// hints, on the values of the arguments.
+fn specialize_with_arguments(
+    callee_idx: usize,
+    mut seeded: Seeded,
+    args: &[CallArgument],
+    call_byte: usize,
+    replace_annotations: bool,
+    ctx: &mut ShapeCtx,
+) -> Option<SpecializedReturn> {
+    let defaults = left_out_defaults(callee_idx, args, ctx);
+    let function = (*ctx.scope_function_nodes.get(callee_idx)?)?;
+    let bound = bound_parameters(function, ctx.text, args);
+    let value_of = |param: &str| bound.iter().find(|(name, _)| name == param).map(|(_, value)| *value);
+    // A parameter that is no array. The argument `n` for the parameter `n` has
+    // one name in both scopes.
+    let of_param = |word: &str, param: &str| word.split('.').next() == Some(param);
+    let sizes: Vec<String> = without_receiver(&ctx.scopes[callee_idx].all_params)
+        .iter()
+        .filter(|param| seeded.shapes.get(*param).is_none_or(Vec::is_empty) && value_of(param) != Some(param))
+        .filter(|param| !defaults.iter().any(|(name, _)| name == *param))
+        .cloned()
+        .collect();
+    let names_size = |dim: &String| {
+        dim_words(dim).any(|word| sizes.iter().any(|size| of_param(word, size)))
+    };
+    // A dim of the caller with the name of the parameter: the hints of the body
+    // cannot tell the two apart.
+    seeded.blind |= seeded.shapes.values().flatten().any(names_size);
+    let again = Seeded { blind: true, ..seeded.clone() };
+    let mut ret = specialize_callee_call(callee_idx, seeded, defaults.clone(), call_byte, replace_annotations, ctx)?;
+    let value = |param: &String| {
+        let value = value_of(param).and_then(|value| ctx.int_argument(value, call_byte));
+        (param.clone(), value.unwrap_or_else(|| UNKNOWN_DIM.to_string()))
+    };
+    if ret.dims_mut().any(|dim| names_size(dim)) {
+        let values = sizes.iter().map(value).chain(defaults).collect();
+        ret = specialize_callee_call(callee_idx, again, values, call_byte, replace_annotations, ctx)?;
+    }
+    // `cfg.n` of the parameter `cfg`.
+    for dim in ret.dims_mut() {
+        if dim_words(dim).any(|word| word.contains('.') && sizes.iter().any(|size| of_param(word, size))) {
+            *dim = UNKNOWN_DIM.to_string();
+        }
+    }
+    Some(ret)
+}
+
 /// The parameters that a call seeds with a tuple carry (`tuple_carries`), with
 /// the number of its items.
 type CarryParams = Vec<(String, usize)>;
 
 /// The parameters that a call gives a value.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Seeded {
     shapes: HashMap<String, Vec<String>>,
     carries: CarryParams,
@@ -9781,10 +9918,22 @@ fn specialize_callee_call(
     let body_assignments = collect_assignment_items(func_node, ctx.text).unwrap_or_default();
     process_assignment_items(func_node, body_assignments, Some(callee_idx), ctx);
 
-    let ret = match func_node.child_by_field_name("body") {
+    let mut ret = match func_node.child_by_field_name("body") {
         Some(body) => trace_specialized_return(body, callee_idx, ctx),
         None => SpecializedReturn::default(),
     };
+    // An integer of the body with no proven dim means nothing in the caller.
+    let is_open_local = |word: &str| {
+        !ctx.scopes[callee_idx].all_params.iter().any(|param| param == word)
+            && !ctx.scalar_dims.contains_key(&(callee_idx, word.to_string()))
+            && ctx.scopes[callee_idx].shapes.get(word).is_none_or(Vec::is_empty)
+            && ctx.links.hiding(callee_idx, ctx.scopes).contains(word)
+    };
+    for dim in ret.dims_mut() {
+        if dim_words(dim).any(is_open_local) {
+            *dim = UNKNOWN_DIM.to_string();
+        }
+    }
 
     ctx.active_specializations.pop();
     if reads_enclosing_live {
@@ -9973,8 +10122,7 @@ fn apply_seeded_user_function(
     let seeded = seed_params_from_call(callee_idx, args, caller_scope_idx, ctx);
     let ints = ctx.int_arguments(callee_idx, args, call_byte);
     let dims = CalleeDims::new(callee_idx, &seeded, &ints, ctx)?;
-    let defaults = left_out_defaults(callee_idx, args, ctx);
-    let result = specialize_callee_call(callee_idx, seeded, defaults, call_byte, false, ctx)?;
+    let result = specialize_with_arguments(callee_idx, seeded, args, call_byte, false, ctx)?;
     Some(dims.apply(&result.single?))
 }
 
@@ -9990,8 +10138,7 @@ fn apply_seeded_user_tuple(
     let seeded = seed_params_from_call(callee_idx, args, caller_scope_idx, ctx);
     let ints = ctx.int_arguments(callee_idx, args, call_byte);
     let dims = CalleeDims::new(callee_idx, &seeded, &ints, ctx)?;
-    let defaults = left_out_defaults(callee_idx, args, ctx);
-    let items = specialize_callee_call(callee_idx, seeded, defaults, call_byte, false, ctx)?.tuple?;
+    let items = specialize_with_arguments(callee_idx, seeded, args, call_byte, false, ctx)?.tuple?;
     Some(items.into_iter().map(|item| item.map(|shape| dims.apply(&shape))).collect())
 }
 
@@ -10076,6 +10223,9 @@ impl ShapeCtx<'_> {
     }
 
     fn int_argument(&self, value: &str, call_byte: usize) -> Option<String> {
+        if let Some(dim) = value.strip_prefix(FREE_DIM).filter(|dim| !has_mark(dim)) {
+            return Some(dim.to_string());
+        }
         let word = value.strip_prefix("self.").unwrap_or(value);
         let is_name = word.starts_with(|c: char| c.is_alphabetic() || c == '_')
             && word.chars().all(|c| c.is_alphanumeric() || c == '_')
@@ -10255,9 +10405,8 @@ fn submodule_scope_result(
         }
         // The body runs in the dims of the caller.
         None => {
-            let defaults = left_out_defaults(callee_idx, args, ctx);
             ctx.instances.push(module.clone());
-            let ret = specialize_callee_call(callee_idx, seeded, defaults, call_byte, true, ctx);
+            let ret = specialize_with_arguments(callee_idx, seeded, args, call_byte, true, ctx);
             ctx.instances.pop();
             let ret = ret?;
             let result = match ret.tuple {

@@ -22,7 +22,7 @@ use super::{
 };
 use crate::imports::ImportScopes;
 use crate::resolution::resolve_call_target;
-use crate::types::{ImportPath, TupleItems, shapes_canonically_equal};
+use crate::types::{ImportPath, TupleItems, UNKNOWN_DIM, shapes_canonically_equal};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Role {
@@ -884,6 +884,36 @@ fn unstable_names(open: &Open, backs: &[&Exit], ctx: &ShapeCtx) -> HashSet<Strin
     unknown
 }
 
+/// A size name (`m = x.shape[0]`) that the body of the loop binds again holds
+/// the dim from before the loop only in the first iteration.
+fn forget_changed_sizes(open: &mut Open, ctx: &mut ShapeCtx) {
+    if !ctx.scalar_dims.keys().any(|(scope, _)| *scope == open.scope) {
+        return;
+    }
+    let mut bound = Vec::new();
+    let mut stack = vec![open.node];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "function_definition" | "class_definition" | "lambda" => continue,
+            "assignment" | "augmented_assignment" | "for_statement" => {
+                if let Some(left) = node.child_by_field_name("left") {
+                    bound_names(left, ctx.text, &mut bound);
+                }
+            }
+            _ => {}
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+    for name in bound {
+        let key = (open.scope, name);
+        if ctx.scalar_dims.contains_key(&key) {
+            open.touch(&key.1, ctx);
+            ctx.scalar_dims.insert(key, UNKNOWN_DIM.to_string());
+        }
+    }
+}
+
 /// What a loop leaves unknown (see `unstable_names`): those names have no
 /// shape from here on. The hints of the body that read the first-iteration
 /// shape of such a name are taken back (`stale_hints`), because the later
@@ -1008,6 +1038,7 @@ impl<'t> Replay<'t> {
                     .lookup(byte)
                     .filter(|&s| s < ctx.scopes.len() && !straight)
                     .unwrap_or(usize::MAX);
+                let looped = matches!(kind, Kind::Loop { .. });
                 self.stack.push(Open {
                     kind,
                     node,
@@ -1024,6 +1055,12 @@ impl<'t> Replay<'t> {
                     looping: LoopState::default(),
                     trying: TryState::default(),
                 });
+                if looped
+                    && scope != usize::MAX
+                    && let Some(open) = self.stack.last_mut()
+                {
+                    forget_changed_sizes(open, ctx);
+                }
             }
             Event::Arm(role) => {
                 if let Some(open) = self.stack.pop() {

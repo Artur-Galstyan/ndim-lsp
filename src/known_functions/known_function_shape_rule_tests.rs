@@ -362,7 +362,7 @@ fn test_diag_cases() {
 #[rustfmt::skip]
 fn test_diagonal_cases() {
     check(KnownFunction::Diagonal, None, &[
-        ("diagonal_batch_matrix", vec![pos("x")], &[("x", &["batch", "m", "n"])], Ok(Some(&["batch", "__free_min(m,n)"]))),
+        ("diagonal_batch_matrix", vec![pos("x")], &[("x", &["batch", "m", "n"])], Ok(Some(&["n", "__free_min(batch,m)"]))),
     ]);
 }
 
@@ -370,7 +370,7 @@ fn test_diagonal_cases() {
 #[rustfmt::skip]
 fn test_trace_cases() {
     check(KnownFunction::Trace, None, &[
-        ("trace_batch_matrix", vec![pos("x")], &[("x", &["batch", "m", "n"])], Ok(Some(&["batch"]))),
+        ("trace_batch_matrix", vec![pos("x")], &[("x", &["batch", "m", "n"])], Ok(Some(&["n"]))),
     ]);
 }
 
