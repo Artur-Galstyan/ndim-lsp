@@ -1357,7 +1357,8 @@ Rules added after `29bfb64` (round four):
   field (`name_module`, `shape_of_named_module_call`): `model = Enc(key)`
   with one binding, or a parameter `model: Enc` that the body does not bind
   again. `jax.vmap(model)(xs)` works too. A parameter has no constructor
-  arguments, and its class must have no subclass in the file.
+  arguments. A class with a subclass in the file makes it an open module (see
+  "Open modules" below).
 - A comprehension of modules of the file can read its loop variable:
   `[Block(64, k) for k in keys]`. That constructor argument then has no
   value, so a dim that needs it is unknown. A `key=` argument is not read at
@@ -1784,6 +1785,24 @@ Truth-driven gaps (2026-11-22, each shape checked by `oracle/check.py`):
     (`without_array_names`).
   - Left: the hints of a body that two calls (also through `grad` or `vmap`)
     run with different shapes are those of the first call.
+
+- Open modules (2026-12-22, `Submodule::open`). A value typed with a class that has
+  a subclass in the file can be any subclass. Only the annotations of the method
+  count, never the body, a constructor default, or a field (`open_method`,
+  `callee_names`). The method of the class and the method that each subclass runs
+  must have the same parameter shapes by position and the same return annotation,
+  and no other binding or transform; else there is no shape and no error. The
+  names of the parameters and unannotated parameters at the end can differ;
+  renamed dims count as different.
+  - The value is a parameter `encoder: Encoder`, a class field `enc: Encoder`
+    with no known constructor call (`extract_submodules`), or an item of a
+    parameter `models: tuple[Encoder, Predictor]`: `e, p = models`
+    (`unpacked_module`), `models[0]`, and `e = models[0]` (`indexed_module`). A
+    field is open also when its class has no subclass. An item whose class has
+    none follows the rule of a parameter.
+  - `vf = jax.vmap(encoder)` maps a module too (`vmapped_module`).
+- Open: `Encoder | None`, a string annotation, `tuple[Encoder, ...]`, and a
+  subclass in another file, which the file does not show.
 
 Test rule from the same audit: an expected shape in a test must come from the
 real library, not from the belief of the author. Eight tests asserted a wrong

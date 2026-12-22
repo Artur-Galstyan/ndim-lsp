@@ -1330,7 +1330,7 @@ pub(super) fn shape_of_indexed_module_call(
 }
 
 /// An integer literal index: `0`, `-1`.
-fn literal_index(node: Node, text: &str) -> Option<i64> {
+pub(super) fn literal_index(node: Node, text: &str) -> Option<i64> {
     let source = node.utf8_text(text.as_bytes()).ok()?;
     let digits = source.strip_prefix('-').unwrap_or(source);
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {

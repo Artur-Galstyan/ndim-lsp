@@ -10192,8 +10192,8 @@ mod tuple_literal_unpack_tests {
         assert!(a.errors.is_empty(), "{:?}", a.errors);
         assert_eq!(hint(&a, 10, "a"), Some(shape(&["4"])));
         assert_eq!(hint(&a, 11, "c"), Some(shape(&["b", "4"])));
-        // `base` can hold a `Sub`.
-        assert_eq!(hint(&a, 12, "d"), None);
+        // `base` can hold a `Sub`, which runs the annotated method of `Enc`.
+        assert_eq!(hint(&a, 12, "d"), Some(shape(&["16"])));
         assert_eq!(hint(&a, 14, "e"), Some(shape(&["b", "4"])));
         assert_eq!(hint(&a, 17, "g"), None);
     }
@@ -16884,6 +16884,308 @@ def run(params, x: Float[Array, "b t 8"]):
         assert_eq!(probe(&user, "r"), (None, 0));
         let method = format!("{head}class M:\n    @functools.partial(jax.vmap, in_axes=(None, 0))\n    def apply(self, x: Float[Array, \"d\"]) -> Float[Array, \"d\"]:\n        return x\n\ndef use(x: Float[Array, \"7 3\"]):\n    m = M()\n    r = m.apply(x)\n    return r\n");
         assert_eq!(probe(&method, "r"), (None, 0));
+    }
+
+    /// A value typed with a base class can be any subclass: the annotations of the
+    /// method give the shape when every subclass of the file agrees. `run` calls
+    /// each function with concrete modules, so `oracle/check.py` sees each line.
+    #[test]
+    fn a_base_class_annotation_gives_the_shape_of_its_call() {
+        let base = r#"import abc
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import jaxtyping
+from jaxtyping import Array, Float
+
+latent_dim = 8
+
+
+class Encoder(eqx.Module):
+    @abc.abstractmethod
+    def __call__(self, x: Float[Array, "in_size"]) -> Float[Array, "latent_dim"]: ...
+
+
+class A(Encoder):
+    mlp: eqx.nn.MLP
+
+    def __init__(self, i, o, key):
+        self.mlp = eqx.nn.MLP(i, o, 16, 1, key=key)
+
+    def __call__(self, x: Float[Array, "in_size"]) -> Float[Array, "latent_dim"]:
+        return self.mlp(x)
+
+
+class B(Encoder):
+    lin: eqx.nn.Linear
+
+    def __init__(self, i, o, key):
+        self.lin = eqx.nn.Linear(i, o, key=key)
+
+    def __call__(self, x: Float[Array, "in_size"]) -> Float[Array, "latent_dim"]:
+        return self.lin(x)
+
+
+def probe(encoder: Encoder, xs: Float[Array, "n 256"]):
+    one = encoder(xs[0])
+    z = eqx.filter_vmap(encoder)(xs)
+    return z
+
+
+def loss(models: tuple[Encoder, Encoder], xs: Float[Array, "n 256"]):
+    e, p = models
+    z = jax.vmap(e)(xs)
+    return z
+
+
+def run():
+    key = jax.random.PRNGKey(0)
+    a, b, xs = A(256, 8, key), B(256, 8, key), jnp.ones((5, 256))
+    probe(a, xs)
+    probe(b, xs)
+    loss((a, b), xs)
+"#;
+        assert_hints(base, &[("one", Some(&["latent_dim"])), ("z", Some(&["n", "latent_dim"]))]);
+        let lines: std::collections::HashSet<u32> = analyze(base).assignment_shapes.iter().filter(|hint| hint.name == "z").map(|hint| hint.line).collect();
+        assert_eq!(lines.len(), 2, "one in probe and one in loss");
+        let more = r#"import abc
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+from jaxtyping import Array, Float
+
+latent_dim = 8
+
+
+class Encoder(eqx.Module):
+    @abc.abstractmethod
+    def __call__(self, x: Float[Array, "in_size"]) -> Float[Array, "latent_dim"]: ...
+
+    @abc.abstractmethod
+    def pair(self, x: Float[Array, "in_size"], k: int) -> tuple[Float[Array, "latent_dim"], Float[Array, "3"]]: ...
+
+    def plain(self, x: Float[Array, "in_size"]):
+        return x
+
+    def helper(self, x: Float[Array, "a b"]) -> Float[Array, "b a"]:
+        return x.T
+
+
+class A(Encoder):
+    lin: eqx.nn.Linear
+
+    def __init__(self, i, o, key):
+        self.lin = eqx.nn.Linear(i, o, key=key)
+
+    def __call__(self, obs: Float[Array, "in_size"], key=None) -> Float[Array, "latent_dim"]:
+        return self.lin(obs)
+
+    def pair(self, x: Float[Array, "in_size"], k: int) -> tuple[Float[Array, "latent_dim"], Float[Array, "3"]]:
+        return self.lin(x), jnp.zeros(3)
+
+
+class A2(A):
+    pass
+
+
+class Predictor(eqx.Module):
+    lin: eqx.nn.Linear
+
+    def __init__(self, key):
+        self.lin = eqx.nn.Linear(8, 5, key=key)
+
+    def __call__(self, z: Float[Array, "8"]) -> Float[Array, "5"]:
+        return self.lin(z)
+
+
+class Holder(eqx.Module):
+    enc: Encoder
+    pred: Predictor
+
+    def __call__(self, xs: Float[Array, "n 256"]):
+        h = self.enc(xs[0])
+        hv = jax.vmap(self.enc)(xs)
+        hp = self.pred(h)
+        hh = self.enc.helper(xs)
+        return hv
+
+
+class Mismatch(eqx.Module):
+    @abc.abstractmethod
+    def __call__(self, x: Float[Array, "4 k"]) -> Float[Array, "k"]: ...
+
+
+class M1(Mismatch):
+    def __call__(self, x: Float[Array, "4 k"]) -> Float[Array, "k"]:
+        return jnp.ones(4) @ x
+
+
+class Differ(eqx.Module):
+    def __call__(self, x: Float[Array, "k"]) -> Float[Array, "k"]:
+        return x
+
+
+class D1(Differ):
+    def __call__(self, x: Float[Array, "k"]) -> Float[Array, "k 1"]:
+        return x[:, None]
+
+
+class Silent(eqx.Module):
+    def __call__(self, x: Float[Array, "k"]) -> Float[Array, "k"]:
+        return x
+
+
+class S1(Silent):
+    def __call__(self, x: Float[Array, "k"]):
+        return x[:, None]
+
+
+class Bare(eqx.Module):
+    def __call__(self, x: Float[Array, "k"]):
+        return x
+
+
+class B1(Bare):
+    pass
+
+
+class Swapped(eqx.Module):
+    def __call__(self, x: Float[Array, "k"]) -> Float[Array, "k"]:
+        return x
+
+
+def other(self, x):
+    return x[:, None]
+
+
+class W1(Swapped):
+    __call__ = other
+
+
+def probe(encoder: Encoder, xs: Float[Array, "n 256"]):
+    one = encoder(xs[0])
+    z = eqx.filter_vmap(encoder)(xs)
+    vf = jax.vmap(encoder)
+    v = vf(xs)
+    a, b = encoder.pair(xs[0], 3)
+    c = encoder.plain(xs[0])
+    d = encoder.helper(xs)
+    e = jax.vmap(jax.vmap(encoder))(xs[None])
+    t = encoder.pair(xs[0], 3)[1]
+    return z
+
+
+def loss(models: tuple[Encoder, Predictor], xs: Float[Array, "n 256"]):
+    e, p = models
+    z = jax.vmap(e)(xs)
+    q = jax.vmap(p)(z)
+    i0 = models[0](xs[0])
+    i1 = jax.vmap(models[1])(z)
+    f = models[0]
+    g = f(xs[0])
+    h = models[0].helper(xs)
+    vm = eqx.filter_vmap(models[0])
+    w = vm(xs)
+    return z
+
+
+def refused(m: Differ, s: Silent, b: Bare, w: Swapped, x: Float[Array, "k"]):
+    r1 = m(x)
+    r2 = s(x)
+    r3 = b(x)
+    r4 = w(x)
+    return x
+
+
+def rebound(encoder: Encoder, xs: Float[Array, "n 256"]):
+    encoder = lambda x: x
+    r5 = encoder(xs[0])
+    return r5
+
+
+def rebound2(models: tuple[Encoder, Predictor], xs: Float[Array, "n 256"], c: bool):
+    e, p = models
+    if c:
+        e = lambda x: x
+    r6 = e(xs[0])
+    return r6
+
+
+def bad(m: Mismatch, x: Float[Array, "5 k"]):
+    r7 = m(x)
+    return r7
+
+
+def step(models: tuple[Encoder, Predictor], state, xs: Float[Array, "n 256"]):
+    models = eqx.apply_updates(models, models)
+    return models, state
+
+
+def train(encoder: Encoder, predictor: Predictor, xs: Float[Array, "n 256"]):
+    state = 0
+    for _ in range(2):
+        (encoder, predictor), state = step((encoder, predictor), state, xs)
+    y1 = encoder(xs[0])
+    y2 = jax.vmap(encoder)(xs)
+    return y2
+
+
+def run():
+    key = jax.random.PRNGKey(0)
+    xs = jnp.ones((5, 256))
+    enc, pred = A(256, 8, key), Predictor(key)
+    probe(enc, xs)
+    probe(A2(256, 8, key), xs)
+    loss((enc, pred), xs)
+    x = jnp.ones(7)
+    refused(D1(), S1(), B1(), Swapped(), x)
+    rebound(enc, xs)
+    rebound2((enc, pred), xs, True)
+    train(enc, pred, xs)
+    Holder(enc, pred)(xs)
+    bad(M1(), jnp.ones((5, 7)))
+"#;
+        let analysis = analyze(more);
+        let errors: Vec<(&str, ShapeErrorKind)> = analysis.errors.iter().map(|e| (e.message.as_str(), e.kind)).collect();
+        assert_eq!(errors, [("call to m: argument 'x' dim 0 expected 4, got 5", ShapeErrorKind::Mismatch)]);
+        let batch: &[&str] = &["n", "latent_dim"];
+        for (name, want) in [
+            ("h", Some(&["latent_dim"] as &[&str])),
+            ("hv", Some(batch)),
+            ("hp", Some(&["5"])),
+            ("hh", Some(&["256", "n"])),
+            ("one", Some(&["latent_dim"])),
+            ("z", Some(batch)),
+            ("v", Some(batch)),
+            ("a", Some(&["latent_dim"])),
+            ("b", Some(&["3"])),
+            // The base has no return annotation there.
+            ("c", None),
+            ("d", Some(&["256", "n"])),
+            ("e", Some(&["1", "n", "latent_dim"])),
+            ("t", Some(&["3"])),
+            ("q", Some(&["n", "5"])),
+            ("i0", Some(&["latent_dim"])),
+            ("i1", Some(&["n", "5"])),
+            ("g", Some(&["latent_dim"])),
+            ("w", Some(batch)),
+            // An override that differs, one with no annotation, a base with none,
+            // and a method that another value replaces.
+            ("r1", None),
+            ("r2", None),
+            ("r3", None),
+            ("r4", None),
+            // The body binds the name again.
+            ("r5", None),
+            ("r6", None),
+            ("r7", None),
+            // A training step gives the modules back.
+            ("y1", Some(&["latent_dim"])),
+            ("y2", Some(batch)),
+        ] {
+            let found = analysis.assignment_shapes.iter().find(|hint| hint.name == name).map(|hint| hint.shape.clone());
+            assert_eq!(found, want.map(shape), "{name}");
+        }
     }
 
     /// The findings of the attack audit. Each expected shape is the shape that the

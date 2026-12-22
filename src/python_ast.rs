@@ -1482,6 +1482,11 @@ impl ClassHierarchy {
             .map_or(&[], |c| &c.mro)
     }
 
+    /// The range of each class of the file.
+    pub(crate) fn ranges(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.classes.iter().map(|c| c.range)
+    }
+
     /// Annotated fields declared in the body of `class` itself.
     pub(crate) fn fields(&self, class: (usize, usize)) -> &[String] {
         self.classes
@@ -1529,6 +1534,20 @@ impl ClassHierarchy {
             .iter()
             .all(|&s| first(&self.classes[s].known_mro) == Some(Some(found)))
             .then_some(found)
+    }
+
+    /// The value that `lookup` gives for `class`, then for each subclass of the
+    /// file, as `resolve_method` finds it. `None` when one has no value.
+    pub(crate) fn resolve_each<T>(
+        &self,
+        class: (usize, usize),
+        lookup: impl Fn((usize, usize)) -> Option<Option<T>>,
+    ) -> Option<Vec<T>> {
+        let own = self.classes.iter().find(|c| c.range == class)?;
+        std::iter::once(&own.mro)
+            .chain(own.subclasses.iter().map(|&s| &self.classes[s].known_mro))
+            .map(|order| order.iter().find_map(|&c| lookup(c))?)
+            .collect()
     }
 
     /// The classes an instance whose methods include those of `class` can

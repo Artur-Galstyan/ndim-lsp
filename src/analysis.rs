@@ -46,7 +46,7 @@ pub(crate) use layer_dims::has_int_annotation;
 use layer_dims::{integer_default, parameter_annotation};
 use modules::{
     Field, Module, apply_module, apply_sequence_call, changed_in_place, field_of, imported_class,
-    imported_module_of, loop_variables, shape_of_indexed_module_call, shape_of_loop_module_call,
+    imported_module_of, literal_index, loop_variables, shape_of_indexed_module_call, shape_of_loop_module_call,
 };
 use inner::{
     called_lambda, comprehension_names, is_builtin_call, is_single_array_argument, lambda_argument,
@@ -1185,6 +1185,13 @@ impl<'a> ShapeCtx<'a> {
     /// a class between them rebinds a field the method reads, since the
     /// method would then see the other binding.
     fn module_callee(&self, module: &Submodule) -> Option<usize> {
+        if module.open {
+            let family = self.hierarchy.family(module.class);
+            let calls = |class: (usize, usize)| {
+                self.hierarchy.binds_attr(class, "__call__") || self.links.methods.get("__call__").is_some_and(|m| m.iter().any(|m| m.0 == class))
+            };
+            return self.open_method(module.class, if family.into_iter().any(calls) { "__call__" } else { "forward" });
+        }
         let method = self
             .hierarchy
             .resolve(&self.submodules.callables, module.class.0, |m| {
@@ -1192,6 +1199,47 @@ impl<'a> ShapeCtx<'a> {
             })?;
         let defining = (method.class_start, method.class_end);
         (!self.rebinds_before(module.class, defining)).then_some(method.scope)
+    }
+
+    /// Scope of the method `name` that `class` gives, when an instance of `class`
+    /// or of any subclass runs a method with the same annotations: the shape of
+    /// each parameter by position, and of the return.
+    fn open_method(&self, class: (usize, usize), name: &str) -> Option<usize> {
+        let methods = self.links.methods.get(name)?;
+        let runs = self.hierarchy.resolve_each(class, |c| {
+            if self.hierarchy.binds_attr(c, name) || self.class_writes(name, c) {
+                return Some(None);
+            }
+            methods.iter().find(|m| m.0 == c).map(|m| Some(m.1))
+        })?;
+        let same = |a: Option<&Vec<String>>, b: Option<&Vec<String>>| match (a, b) {
+            (Some(a), Some(b)) => shapes_canonically_equal(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        let same_items = |a: Option<&TupleItems>, b: Option<&TupleItems>| match (a, b) {
+            (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a.as_ref(), b.as_ref())),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        let base = *runs.first()?;
+        let agrees = |scope: usize| {
+            let (own, other) = (&self.scopes[base], &self.scopes[scope]);
+            let params = own.all_params.len().max(other.all_params.len());
+            let annotated = |at: usize| {
+                let of = |idx: usize| self.scopes[idx].all_params.get(at);
+                let shape = |idx: usize| of(idx).and_then(|param| self.original_shapes[idx].get(param));
+                let items = |idx: usize| of(idx).and_then(|param| self.scopes[idx].tuple_params.get(param));
+                same(shape(base), shape(scope)) && same_items(items(base), items(scope))
+            };
+            matches!(self.scope_function_nodes[scope].map(|node| method_kind(node, self.text)), Some(MethodKind::Instance))
+                && other.all_params.first().map(String::as_str) == Some("self")
+                && !self.links.redefined[scope]
+                && !self.is_transformed(scope)
+                && (other.return_shape.is_some() || other.return_items.is_some())
+                && (1..params).all(annotated)
+                && same(own.return_shape.as_ref(), other.return_shape.as_ref())
+                && same_items(own.return_items.as_ref(), other.return_items.as_ref())
+        };
+        runs.into_iter().all(agrees).then_some(base)
     }
 
     /// Whether a class before `defining` in the MRO of `class` rebinds a field
@@ -1212,6 +1260,9 @@ impl<'a> ShapeCtx<'a> {
     /// Scope of the instance method that `module.<name>(...)` runs, with the
     /// guards of `module_callee` and `method_callee`.
     fn module_method(&self, module: &Submodule, name: &str) -> Option<usize> {
+        if module.open {
+            return self.open_method(module.class, name);
+        }
         let methods = self.links.methods.get(name)?;
         let callee = self.hierarchy.resolve_method(module.class, false, |c| {
             if self.hierarchy.binds_attr(c, name) || self.class_writes(name, c) {
@@ -1524,7 +1575,8 @@ impl<'a> ShapeCtx<'a> {
     /// dataclass-style fields, in dataclass order) and every attribute the
     /// class writes. Layer dims lose their `self.` prefix at classification,
     /// so `self.features` can appear as `features`. An attribute holds its
-    /// value only through `self.<attr> = <parameter>`.
+    /// value only through `self.<attr> = <parameter>`. An open module can have
+    /// another constructor, so no name has a value.
     fn callee_names<'s>(
         &'s self,
         module: &'s Submodule,
@@ -1600,6 +1652,9 @@ impl<'a> ShapeCtx<'a> {
             }
         }
         move |name| {
+            if module.open {
+                return None;
+            }
             if self.submodule_at(name, module.class.0).is_some() {
                 let param = resolve_alias_at(self.aliases, self.hierarchy, name, module.class.0);
                 return Some(param.and_then(|param| given.get(param).cloned()));
@@ -3774,6 +3829,11 @@ fn shape_of_call(node: Node, ctx: &mut ShapeCtx) -> Option<Vec<String>> {
     {
         return result;
     }
+    if func_node.kind() == "subscript"
+        && let Some(shape) = shape_of_named_module_call(node, ctx)
+    {
+        return Some(shape);
+    }
 
     // jax: `x.at[index].set(value)` and the other updates give an array of
     // the shape of `x`.
@@ -4054,6 +4114,9 @@ fn shape_of_call(node: Node, ctx: &mut ShapeCtx) -> Option<Vec<String>> {
         );
         if let Some(shape) = ctx.check(result, target, args_node.range())? {
             return Some(shape);
+        }
+        if let Some((module, axes)) = vmapped_module(info.site, ctx) {
+            return apply_vmapped_submodule(&module, &info.wrapped, &args, &axes, scope_idx, args_node, ctx);
         }
         let axes = [(info.in_axes, info.out_axes)];
         return vmapped_user_function(&info.wrapped, info.site, &axes, &args, scope_idx, args_node, ctx);
@@ -5729,6 +5792,9 @@ struct Submodule {
     ctor_args: Vec<CallArgument>,
     /// Start of the constructor call, to resolve `self.<attr>` in its arguments.
     byte: usize,
+    /// The value has the class as its annotation and can be any subclass: only
+    /// the annotations of the method count (`open_method`).
+    open: bool,
 }
 
 /// A `self.<attr>` field of one class, mirroring `ScopedSelfAttrLayer`.
@@ -5803,18 +5869,127 @@ fn constructed_module(
         class: hierarchy.class_named(name)?,
         ctor_args: extract_call_arguments(call.child_by_field_name("arguments")?, text).ok()?,
         byte: call.start_byte(),
+        open: false,
     })
+}
+
+/// The module of a value at `byte` with the annotation `class`. It has no
+/// constructor arguments, so a result that needs one stays unknown, and it can
+/// hold a subclass (`Submodule::open`).
+fn annotated_module(
+    class: &str,
+    byte: usize,
+    import_map: &HashMap<String, ImportPath>,
+    hierarchy: &ClassHierarchy,
+) -> Option<Submodule> {
+    let found = hierarchy.class_named(class).filter(|_| !is_imported(import_map, class))?;
+    Some(Submodule { class: found, ctor_args: Vec::new(), byte, open: hierarchy.has_subclass(found) })
+}
+
+/// The items of the annotation `tuple[A, B]`. `None` for any other annotation
+/// and for `tuple[A, ...]`.
+fn tuple_annotation_items(annotation: &str) -> Option<Vec<&str>> {
+    let (head, items) = annotation.split_once('[')?;
+    let items = split_top_level(items.trim_end().strip_suffix(']')?);
+    let items: Vec<&str> = items.into_iter().map(str::trim).filter(|item| !item.is_empty()).collect();
+    (matches!(head.trim(), "tuple" | "Tuple" | "typing.Tuple") && !items.contains(&"...")).then_some(items)
+}
+
+/// The module of each item of the name `models`, a parameter with the
+/// annotation `tuple[A, B]` that the body never binds again.
+fn tuple_param_modules(models: Node, ctx: &ShapeCtx) -> Option<Vec<Option<Submodule>>> {
+    let text = |node: Node| ctx.text.get(node.byte_range());
+    let name = text(models).filter(|_| models.kind() == "identifier")?;
+    if !module_holders(ctx).contains(name) {
+        return None;
+    }
+    let (owner, NameBinding::Opaque) = nearest_binding(models, name, ctx) else {
+        return None;
+    };
+    let parameter = sole_typed_parameter(owner, name, ctx).filter(|_| owner.kind() == "function_definition")?;
+    let items = tuple_annotation_items(text(parameter.child_by_field_name("type")?)?)?;
+    let byte = parameter.start_byte();
+    Some(items.iter().map(|class| annotated_module(class, byte, ctx.imports.at(byte), ctx.hierarchy)).collect())
+}
+
+/// The module of `models[0]` (`tuple_param_modules`).
+fn indexed_module(node: Node, ctx: &ShapeCtx) -> Option<Submodule> {
+    let subscript = node.child_by_field_name("subscript").filter(|_| node.kind() == "subscript" && node.named_child_count() == 2)?;
+    let mut items = tuple_param_modules(node.child_by_field_name("value")?, ctx)?;
+    let at = literal_index(subscript, ctx.text)?;
+    let at = if at < 0 { items.len().checked_add_signed(at as isize)? } else { at as usize };
+    items.get_mut(at)?.take()
+}
+
+/// The module that `name` holds in `owner` when its one binding is `e, p =
+/// models` (`tuple_param_modules`).
+fn unpacked_module(owner: Node, name: &str, ctx: &ShapeCtx) -> Option<Submodule> {
+    let scope = function_scope(owner, ctx).filter(|_| owner.kind() == "function_definition")?;
+    if ctx.links.poisoned[scope].contains(name) || ctx.scopes[scope].all_params.iter().any(|param| param == name) {
+        return None;
+    }
+    let item = |statement: Node| {
+        let (left, right) = (statement.child_by_field_name("left")?, statement.child_by_field_name("right")?);
+        let pattern = statement.kind() == "assignment" && matches!(left.kind(), "pattern_list" | "tuple_pattern");
+        let items = tuple_param_modules(right, ctx).filter(|_| pattern)?;
+        let names: Vec<Node> = left.named_children(&mut left.walk()).filter(|target| target.kind() != "comment").collect();
+        let is_name = |target: &Node| target.kind() == "identifier" && ctx.text.get(target.byte_range()) == Some(name);
+        let plain = names.len() == items.len() && names.iter().all(|target| target.kind() == "identifier");
+        let at = names.iter().position(is_name).filter(|_| plain && names.iter().filter(|target| is_name(target)).count() == 1)?;
+        items.into_iter().nth(at)?
+    };
+    let found = RefCell::new(Vec::new());
+    let kept = |statement: Node| {
+        ctx.gives_back(statement, name) || item(statement).map(|module| found.borrow_mut().push(module)).is_some()
+    };
+    let (mut values, mut bound) = (Vec::new(), false);
+    let body = owner.child_by_field_name("body")?;
+    let plain = collect_name_values_until(body, name, ctx.text, &mut values, &mut bound, usize::MAX, &kept) && !bound;
+    let found = found.into_inner();
+    (plain && found.len() == 1).then(|| found.into_iter().next()).flatten()
+}
+
+/// The module that the callable `node` holds: a name (`name_module`) or an
+/// item of a tuple (`indexed_module`).
+fn callable_module(node: Node, ctx: &ShapeCtx) -> Option<Submodule> {
+    match node.kind() {
+        "identifier" => name_module(node, ctx.text.get(node.byte_range())?, ctx),
+        _ => indexed_module(node, ctx),
+    }
 }
 
 /// The module of this file that the name `name` holds at `at`: its one
 /// binding is `Class(...)`, or it is a parameter with the annotation `Class`
-/// that the body does not bind again. A parameter has no constructor
-/// arguments, so a result that needs one stays unknown, and it can hold a
-/// subclass, so a class with a subclass in the file is not taken.
+/// that the body does not bind again (`annotated_module`), or an item of a
+/// parameter with the annotation `tuple[Class, ...]`.
 fn name_module(at: Node, name: &str, ctx: &ShapeCtx) -> Option<Submodule> {
-    // Each call of a plain name comes here, so one pass over the file
-    // decides first which names can hold a module at all.
-    let holders = ctx.module_holders.get_or_init(|| {
+    if !module_holders(ctx).contains(name) {
+        return None;
+    }
+    let (owner, binding) = nearest_binding(at, name, ctx);
+    let construct = |value: Node| {
+        constructed_module(value, ctx.text, ctx.imports.at(value.start_byte()), ctx.hierarchy)
+            .or_else(|| indexed_module(value, ctx))
+    };
+    match binding {
+        NameBinding::Values(values) if values.len() == 1 => construct(values[0]),
+        NameBinding::Unbound => None,
+        _ if let Some(value) = module_value(owner, name, ctx) => construct(value),
+        NameBinding::Opaque if owner.kind() == "function_definition" => {
+            let Some(parameter) = sole_typed_parameter(owner, name, ctx) else {
+                return unpacked_module(owner, name, ctx);
+            };
+            let class = ctx.text.get(parameter.child_by_field_name("type")?.byte_range())?;
+            annotated_module(class, parameter.start_byte(), ctx.imports.at(parameter.start_byte()), ctx.hierarchy)
+        }
+        _ => None,
+    }
+}
+
+/// The names of the file that can hold a module, or a tuple of them. Each call
+/// of a plain name comes here, so one pass over the file decides first.
+fn module_holders<'c>(ctx: &'c ShapeCtx) -> &'c HashSet<String> {
+    ctx.module_holders.get_or_init(|| {
         let is_word = |c: char| c.is_alphanumeric() || c == '_';
         let is_class = |value: &str| {
             let class = value.trim_start().split(|c: char| !is_word(c)).next().unwrap_or("");
@@ -5835,38 +6010,30 @@ fn name_module(at: Node, name: &str, ctx: &ShapeCtx) -> Option<Submodule> {
             .filter(|target| !target.is_empty() && target.chars().all(is_word))
             .map(str::to_string)
             .collect();
+        let mut tuples: HashSet<&str> = HashSet::new();
         for (scope, function) in ctx.scope_function_nodes.iter().enumerate() {
             let Some(function) = function else { continue };
             for param in &ctx.scopes[scope].all_params {
-                let class = layer_dims::parameter_annotation(*function, param, ctx.text);
-                if class.is_some_and(|class| ctx.hierarchy.class_named(class).is_some()) {
+                let Some(class) = layer_dims::parameter_annotation(*function, param, ctx.text) else {
+                    continue;
+                };
+                if ctx.hierarchy.class_named(class).is_some() {
                     holders.insert(param.clone());
+                } else if tuple_annotation_items(class).is_some_and(|items| items.into_iter().any(is_class)) {
+                    tuples.insert(param);
                 }
             }
         }
-        holders
-    });
-    if !holders.contains(name) {
-        return None;
-    }
-    let (owner, binding) = nearest_binding(at, name, ctx);
-    let construct = |value: Node| constructed_module(value, ctx.text, ctx.imports.at(value.start_byte()), ctx.hierarchy);
-    match binding {
-        NameBinding::Values(values) if values.len() == 1 => construct(values[0]),
-        NameBinding::Unbound => None,
-        _ if let Some(value) = module_value(owner, name, ctx) => construct(value),
-        NameBinding::Opaque if owner.kind() == "function_definition" => {
-            let parameter = sole_typed_parameter(owner, name, ctx)?;
-            let text = |node: Node| ctx.text.get(node.byte_range());
-            let class = text(parameter.child_by_field_name("type")?)?;
-            if is_imported(ctx.imports.at(parameter.start_byte()), class) {
-                return None;
+        // `e, p = models` and `e = models[0]` of a parameter `models: tuple[A, B]`.
+        for (target, value) in ctx.text.lines().filter(|_| !tuples.is_empty()).filter_map(|line| line.split_once('=')) {
+            let value = value.trim_start();
+            if tuples.contains(&value[..value.find(|c| !is_word(c)).unwrap_or(value.len())]) {
+                holders.extend(target.split(|c| !is_word(c)).filter(|word| !word.is_empty()).map(str::to_string));
             }
-            let class = ctx.hierarchy.class_named(class).filter(|class| !ctx.hierarchy.has_subclass(*class))?;
-            Some(Submodule { class, ctor_args: Vec::new(), byte: parameter.start_byte() })
         }
-        _ => None,
-    }
+        holders.extend(tuples.into_iter().map(str::to_string));
+        holders
+    })
 }
 
 /// The one value of the local or module name `name` of `owner` apart from the
@@ -5964,6 +6131,7 @@ fn held_module_method(object: Node, method: &str, call_byte: usize, ctx: &ShapeC
             }
             name_module(object, name, ctx)?
         }
+        "subscript" if classify_method_call(method).is_none() => indexed_module(object, ctx)?,
         _ => return None,
     };
     let flax_apply = method == "apply" && ctx.module_method(&module, "apply").is_none();
@@ -6026,16 +6194,28 @@ fn apply_instance_field(
     }
 }
 
-/// `model(x)` for a name that holds a module of this file (`name_module`).
+/// `model(x)` and `models[0](x)` for a module of this file (`callable_module`).
 fn shape_of_named_module_call(node: Node, ctx: &mut ShapeCtx) -> Option<Vec<String>> {
-    let callee = node.child_by_field_name("function").filter(|callee| callee.kind() == "identifier")?;
+    let callee = node.child_by_field_name("function")?;
     let name = ctx.text.get(callee.byte_range())?;
-    let module = name_module(callee, name, ctx)?;
+    let module = callable_module(callee, ctx)?;
     let args_node = node.child_by_field_name("arguments")?;
     let scope_idx = ctx.links.scope_index.lookup(node.start_byte())?;
     let raw_args = extract_call_arguments(args_node, ctx.text).ok()?;
     let args = resolve_call_args(raw_args, args_node, scope_idx, ctx)?;
     apply_submodule_call(&module, name, &args, node.start_byte(), scope_idx, args_node.range(), ctx)
+}
+
+/// The annotation of the field `field: Class` in the body of the class at `class`.
+fn class_field_annotation<'t>(root: Node, class: (usize, usize), field: &str, text: &'t str) -> Option<&'t str> {
+    let class = root.descendant_for_byte_range(class.0, class.1)?;
+    let body = class.child_by_field_name("body")?;
+    let mut cursor = body.walk();
+    body.named_children(&mut cursor).filter_map(|statement| statement.named_child(0)).find_map(|assignment| {
+        let left = assignment.child_by_field_name("left").filter(|_| assignment.kind() == "assignment")?;
+        let annotation = assignment.child_by_field_name("type").filter(|_| text.get(left.byte_range()) == Some(field))?;
+        text.get(annotation.byte_range())
+    })
 }
 
 fn extract_submodules(
@@ -6086,6 +6266,26 @@ fn extract_submodules(
                 class_end: write.class.1,
                 module,
             }),
+        }
+    }
+
+    // `enc: Encoder` in the class body, when no constructor call is known: only
+    // the annotations of `Encoder` count.
+    for class in hierarchy.ranges() {
+        for field in hierarchy.fields(class) {
+            let Some(annotation) = class_field_annotation(root, class, field, text) else {
+                continue;
+            };
+            let Some(module) = annotated_module(annotation, class.0, imports.at(class.0), hierarchy) else {
+                continue;
+            };
+            let fields = out.fields.entry(field.clone()).or_default();
+            let module = Some(Field::One(Module::Local(Submodule { open: true, ..module })));
+            match fields.iter_mut().find(|f| (f.class_start, f.class_end) == class) {
+                Some(field) if field.module.is_none() => field.module = module,
+                Some(_) => {}
+                None => fields.push(SubmoduleField { class_start: class.0, class_end: class.1, module }),
+            }
         }
     }
 
@@ -7825,6 +8025,7 @@ fn user_callee(call: Node, ctx: &ShapeCtx) -> Option<UserCallee> {
             let (module, callee, flax_apply) = held_module_method(object, method, byte, ctx)?;
             Some(UserCallee::Module { module, callee, flax_apply })
         }
+        "subscript" => module(indexed_module(func, ctx)?),
         _ => None,
     }
 }
@@ -8540,7 +8741,7 @@ fn shape_of_inline_vmap(
             let range = outer_args_node.range();
             return apply_inline_vmap_layer_chain((&callable, &kind), &outer_args, &axes, scope_idx, range, ctx);
         }
-        if let Some(module) = name_module(inner_call, &callable, ctx) {
+        if let Some(module) = callable_module(callable_node, ctx) {
             let outer_args = resolve_call_args(outer_args, outer_args_node, scope_idx, ctx)?;
             return apply_vmapped_submodule(&module, &callable, &outer_args, &axes, scope_idx, outer_args_node, ctx);
         }
@@ -8625,6 +8826,16 @@ fn vmap_target_lambda(site: usize, args_node: Node, scope_idx: usize, ctx: &mut 
         return None;
     }
     vmapped_lambda(lambda, &axes, args_node, scope_idx, ctx)
+}
+
+/// The module that the `vmap` call at `site` maps.
+fn vmapped_module(site: usize, ctx: &ShapeCtx) -> Option<(Submodule, Vec<(InAxes, isize)>)> {
+    let mut node = ctx.root.descendant_for_byte_range(site, site)?;
+    while node.kind() != "call" {
+        node = node.parent()?;
+    }
+    let (callable, axes) = collect_vmap_axes(node, ctx)?;
+    Some((callable_module(callable, ctx)?, axes))
 }
 
 /// `jax.lax.map(lambda x: ..., xs)`: the lambda runs on one row of `xs`.

@@ -821,6 +821,19 @@ mod propagate_memo {
     }
 
     #[test]
+    fn an_override_reaches_the_calls_of_the_base_class() {
+        let method = "    def __call__(self, x: Float[Array, \"b\"]) -> Float[Array, \"b\"]:\n        return x\n\n\n";
+        let classes = format!("class Base:\n{method}class Sub(Base):\n{method}");
+        let uses = "def use(m: Base, x: Float[Array, \"4\"]):\n    y = m(x)\n    return y\n\n\ndef both(ms: tuple[Base, Base], x: Float[Array, \"4\"]):\n    e, p = ms\n    z = e(x)\n    return z\n\n\n";
+        let before = format!("{}{classes}{uses}", filler(FILLERS));
+        let changed = before.replace(&format!("class Sub(Base):\n{method}"), &format!("class Sub(Base):\n{}", method.replace("-> Float[Array, \"b\"]", "-> Float[Array, \"b 1\"]")));
+        edit(&before, &changed);
+        let added = format!("{before}class Late(Sub):\n{}", method.replace(" -> Float[Array, \"b\"]", ""));
+        let stats = edit(&before, &added);
+        assert!(stats.replayed_units >= FILLERS, "{stats:?}");
+    }
+
+    #[test]
     fn self_method_calls_match_every_method_of_that_name() {
         let a = "class A:\n    def step(self, x: Float[Array, \"b d\"]) -> Float[Array, \"b d\"]:\n        return x\n\n\n";
         let b = "class B:\n    def step(self, x: Float[Array, \"c e\"]):\n        return x\n\n    def run(self, x: Float[Array, \"b d\"]):\n        y = self.step(x)\n        return y\n\n\n";
