@@ -20,6 +20,9 @@ rm -rf "$src" && mkdir -p "$src" && NDIM_DUMP_SOURCES="$src" cargo test --quiet 
 line=$(oracle/.venv/bin/python oracle/check.py "$src" 2>/dev/null | tail -1)
 gate "outside truth (test sources)" "$(echo "$line" | grep -q 'wrong shapes: 0, false errors: 0' && echo ok || echo "$line")"
 
+line=$(oracle/.venv/bin/python oracle/check.py oracle/usage --complete 2>/dev/null | tail -1)
+gate "usage programs" "$(echo "$line" | grep -q '^programs: [1-9].*wrong shapes: 0, false errors: 0, lost shapes: 0, stale marks: 0, failed programs: 0$' && echo ok || echo "${line:-the check crashed}")"
+
 line=$(oracle/.venv/bin/python bench/jax_compat/check.py 2>&1 | tail -1)
 gate "real JAX cases" "$(echo "$line" | grep -q 'runtime cases passed' && echo ok || echo "$line")"
 

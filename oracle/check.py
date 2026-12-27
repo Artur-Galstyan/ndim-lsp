@@ -9,6 +9,15 @@ A shape of the tool must equal each shape the name had on that line. An error
 of the tool on a line that ran to its end is a false error. "Unknown" from the
 tool always passes. A function runs with one array for each jaxtyping
 parameter, with a different prime size for each dim name.
+
+    oracle/.venv/bin/python oracle/check.py oracle/usage --complete
+
+With --complete each file runs as a program (`__name__` is "__main__") and no
+function is called on its own. An assigned array with no complete shape from
+the tool fails too. `?` is complete at an axis whose size differs between runs
+of the line, and no shape is complete when the rank differs. `# no shape:
+<reason>` at the end of the line allows a gap, and fails when the line has
+nothing left to allow. PRNG keys and the name `_` are left out.
 """
 
 import ast
@@ -141,6 +150,8 @@ class Trace:
         self.filename = filename
         self.seen = defaultdict(set)  # (line, name) -> shapes
         self.ints = defaultdict(dict)  # line -> int locals
+        self.sizes = {}  # (line, name, shape) -> int locals at that moment
+        self.keys = set()  # (line, name) of PRNG keys
         self.done = set()  # lines that ran to their end
         self.raised = set()
         self.last = {}
@@ -158,10 +169,15 @@ class Trace:
             previous = self.last.get(key)
             if previous is not None and previous not in self.raised:
                 self.done.add(previous)
+                ints = {name: value for name, value in frame.f_locals.items() if type(value) is int}
                 for name, value in list(frame.f_locals.items()):
                     shape = getattr(value, "shape", None)
                     if isinstance(shape, tuple) and all(isinstance(d, int) for d in shape):
                         self.seen[(previous, name)].add(tuple(int(d) for d in shape))
+                        self.sizes[(previous, name, tuple(shape))] = ints
+                        dtype = str(getattr(value, "dtype", ""))
+                        if dtype.startswith("key<") or dtype == "uint32" and shape[-1:] == (2,):
+                            self.keys.add((previous, name))
                     elif type(value) is int:
                         self.ints[previous][name] = value
             self.last[key] = frame.f_lineno if event == "line" else None
@@ -176,7 +192,7 @@ def alarm(*_):
     raise Timeout()
 
 
-def run_file(path):
+def run_file(path, program=False):
     try:
         source = path.read_text()
     except UnicodeDecodeError:
@@ -190,10 +206,12 @@ def run_file(path):
     except SyntaxError:
         return None
     namespace = prelude()
+    if program:
+        namespace["__name__"] = "__main__"
     signal.signal(signal.SIGALRM, alarm)
 
     def guarded(call, where):
-        signal.alarm(5)
+        signal.alarm(120 if program else 5)
         quiet = open(os.devnull, "w")
         stdout, stderr, sys.stdout, sys.stderr = sys.stdout, sys.stderr, quiet, quiet
         sys.settrace(trace)
@@ -237,7 +255,7 @@ def run_file(path):
         result["bindings"][(node.lineno, node.end_lineno)] = sizes
         guarded(lambda: function(*values), node.lineno)
 
-    for node in tree.body:
+    for node in [] if program else tree.body:
         if isinstance(node, ast.FunctionDef) and not node.decorator_list and callable(namespace.get(node.name)):
             call(node, namespace[node.name], 0)
         elif isinstance(node, ast.ClassDef) and isinstance(namespace.get(node.name), type):
@@ -279,20 +297,71 @@ def dims_agree(dims, shape, env):
     return None if unknown else True
 
 
+def assigned_names(tree):
+    """The (line, name) of each name that a statement binds."""
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.For, ast.NamedExpr)):
+            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                for name in ast.walk(target):
+                    if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store):
+                        yield name.lineno, name.id
+
+
+def lost_shapes(key, path, trace, shapes):
+    """The assigned arrays with no complete tool shape, and the stale marks."""
+    source = path.read_text()
+    lines, tree = source.splitlines(), ast.parse(source)
+    # `...` is the full answer only in a function that has it in its signature.
+    open_rank = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and "..." in ast.unparse(node.args):
+            open_rank.update(range(node.lineno, node.end_lineno + 1))
+
+    def complete(line, dims, observed):
+        """`?` is the full answer at an axis whose size differs between runs."""
+        if any(d == "..." or d.startswith("*") for d in dims):
+            return line in open_rank and "?" not in dims
+        return all(d != "?" or len({shape[axis] for shape in observed if axis < len(shape)}) > 1 for axis, d in enumerate(dims))
+
+    told = defaultdict(list)
+    for line, name, dims in shapes:
+        told[(line, name)].append(dims)
+    marked = {i for i, text in enumerate(lines, 1) if re.search(r"# no shape: \S", text)}
+    lost, used = [], set()
+    for line, name in sorted(set(assigned_names(tree))):
+        observed = trace.seen.get((line, name))
+        if not observed or name == "_" or (line, name) in trace.keys:
+            continue
+        answers = told[(line, name)]
+        if answers and all(complete(line, dims, observed) for dims in answers):
+            continue
+        # No shape is true for runs of different rank.
+        if not answers and len({len(shape) for shape in observed}) > 1:
+            continue
+        if line in marked:
+            used.add(line)
+        else:
+            lost.append({"file": key, "line": line, "name": name, "code": lines[line - 1].strip(), "runtime": sorted(observed), "tool": answers})
+    return lost, [{"file": key, "line": line, "code": lines[line - 1].strip()} for line in sorted(marked - used)]
+
+
 def main():
-    directory = Path(sys.argv[1]).resolve()
+    complete = "--complete" in sys.argv
+    directory = Path(next(arg for arg in sys.argv[1:] if arg != "--complete")).resolve()
     shapes, errors = tool_output(directory)
     os.chdir("/tmp")
     totals = defaultdict(int)
     wrong, false_errors, missed, gaps = [], [], [], []
+    lost, stale, failed = [], [], []
     for path in sorted(directory.rglob("*.py")):
         if ".venv" in path.parts:
             continue
         key = str(path.relative_to(directory))
-        result = run_file(path)
+        result = run_file(path, complete)
         totals["files"] += 1
         if result is None:
             totals["files_not_python"] += 1
+            failed.append({"file": key, "raised": "not Python"})
             continue
         trace = result["trace"]
         totals["functions_run"] += result["functions"]
@@ -313,7 +382,7 @@ def main():
             observed = trace.seen.get((line, name))
             if not observed:
                 continue
-            verdicts = [dims_agree(dims, shape, env_at(line)) for shape in observed]
+            verdicts = [dims_agree(dims, shape, env_at(line) | trace.sizes[(line, name, shape)]) for shape in observed]
             if any(verdict is False for verdict in verdicts) and re.search(result["annotated"], text(line)):
                 # The tool trusts a return annotation. The body broke it.
                 totals["shapes_from_a_broken_annotation"] += 1
@@ -344,8 +413,27 @@ def main():
                 if not message.startswith(("NameError", "AttributeError", "ImportError", "ModuleNotFoundError")):
                     totals["runtime_shape_errors_without_tool_error"] += 1
                     missed.append({"file": key, "line": where, "code": text(where), "runtime": message})
+        if complete:
+            failed += [{"file": key, "line": where, "raised": message} for where, message in result["raised"]]
+            new_lost, new_stale = lost_shapes(key, path, trace, shapes.get(key, []))
+            lost += new_lost
+            stale += new_stale
     report = {"totals": dict(totals), "wrong_shapes": wrong, "false_errors": false_errors, "missed_errors": missed, "no_shape": gaps}
     Path("/tmp/ndim-oracle").mkdir(exist_ok=True)
+    if complete:
+        report.update(lost_shapes=lost, stale_marks=stale, failed_programs=failed)
+        Path("/tmp/ndim-oracle/complete.json").write_text(json.dumps(report, indent=1, default=str))
+        for gap in lost:
+            tool = f"  (tool: {gap['tool']})" if gap["tool"] else ""
+            print(f"{gap['file']}:{gap['line']}  {gap['name']}  {gap['code']}  {' | '.join(map(str, gap['runtime']))}{tool}")
+        for title, items in (("wrong shape", wrong), ("false error", false_errors), ("stale mark", stale), ("failed program", failed)):
+            for item in items:
+                print(f"{title}: {item}")
+        print(
+            f"programs: {totals['files']}, wrong shapes: {len(wrong)}, false errors: {len(false_errors)}, "
+            f"lost shapes: {len(lost)}, stale marks: {len(stale)}, failed programs: {len(failed)}"
+        )
+        return 1 if wrong or false_errors or lost or stale or failed or not totals["files"] else 0
     Path("/tmp/ndim-oracle/report.json").write_text(json.dumps(report, indent=1, default=str))
     print(json.dumps(dict(totals), indent=1))
     print(f"wrong shapes: {len(wrong)}, false errors: {len(false_errors)}  ->  /tmp/ndim-oracle/report.json")
