@@ -13,6 +13,7 @@ use std::collections::HashSet;
 
 use tree_sitter::Node;
 
+use super::trees::Tree;
 use super::{
     NameBinding, ShapeCtx, find_positional_arg_node, insert_target_names, is_array_expr,
     is_scalar_expr, is_tuple_value, nearest_binding, scalar_dim_expr, shape_of_expression,
@@ -38,6 +39,7 @@ struct Undo {
     set: Option<Vec<String>>,
     carry: Option<usize>,
     items: Option<TupleItems>,
+    tree: Option<Tree>,
     scalar_dim: Option<String>,
     masked: bool,
 }
@@ -71,6 +73,7 @@ impl Frame {
         let shape = ctx.scopes[self.scope].shapes.remove(&name);
         let carry = ctx.tuple_carries.remove(&key);
         let items = ctx.tuple_items.remove(&key);
+        let tree = ctx.trees.remove(&key);
         let scalar_dim = ctx.scalar_dims.remove(&key);
         let mut set = None;
         let mut masked = false;
@@ -102,6 +105,7 @@ impl Frame {
             set,
             carry,
             items,
+            tree,
             scalar_dim,
             masked,
         });
@@ -130,6 +134,9 @@ impl Frame {
             }
             if let Some(items) = undo.items {
                 ctx.tuple_items.insert(key.clone(), items);
+            }
+            if let Some(tree) = undo.tree {
+                ctx.trees.insert(key.clone(), tree);
             }
             if let Some(dim) = undo.scalar_dim {
                 ctx.scalar_dims.insert(key, dim);
@@ -257,7 +264,7 @@ fn range_count(args: &[Node], scope_idx: usize, ctx: &ShapeCtx) -> Option<usize>
 }
 
 /// The first axis and the rows of an iterated array.
-enum Iterated {
+pub(super) enum Iterated {
     /// A value that is not provably an array, or has no shape.
     Unknown,
     /// A rank-0 array: Python raises when it is iterated.
@@ -268,7 +275,7 @@ enum Iterated {
     },
 }
 
-fn rows_of(node: Node, ctx: &mut ShapeCtx) -> Iterated {
+pub(super) fn rows_of(node: Node, ctx: &mut ShapeCtx) -> Iterated {
     let shape = shape_of_expression(node, ctx);
     match shape {
         Some(shape) if is_array_expr(node, ctx, &mut Vec::new()) => match shape.split_first() {
@@ -791,6 +798,13 @@ pub(super) fn scan_lambda_output(
         }
         shape_of_expression(output, ctx)
     })
+}
+
+/// The one array that `lambda` gives for arguments of `shapes`.
+pub(super) fn mapped_leaf(lambda: Node, shapes: Vec<Vec<String>>, scope_idx: usize, ctx: &mut ShapeCtx) -> Option<Vec<String>> {
+    let given = shapes.into_iter().map(|shape| (None, Inner::Array(shape))).collect();
+    let params = complete_arguments(lambda, given, ctx)?;
+    eval_lambda(lambda, scope_idx, params, ctx, single_output)
 }
 
 /// The lambda an argument node is, when it is one.

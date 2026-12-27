@@ -16,7 +16,9 @@ use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
+use super::inner::{Iterated, rows_of};
 use super::modules::binders;
+use super::trees::Tree;
 use super::{
     Lhs, ShapeCtx, TupleTarget, collect_assignment_items, collect_global_names, insert_identifiers,
 };
@@ -66,6 +68,9 @@ pub(super) enum Event<'t> {
     /// `del`): their shape is unknown from here on. The scope is the one at
     /// the byte of the event.
     Bind(Vec<String>),
+    /// The target and the iterated value of `for row in x`, after the `Bind`.
+    Row(Node<'t>, Node<'t>),
+    Return(Node<'t>),
     Done,
 }
 
@@ -130,7 +135,10 @@ fn visit<'t>(node: Node<'t>, src: &Source, out: &mut Vec<Marked<'t>>) {
         "try_statement" => visit_try(node, src, out),
         "match_statement" => visit_match(node, src, out),
         "with_statement" => visit_with(node, src, out),
-        "return_statement" => push(out, node.start_byte(), Event::Jump(Jump::Return)),
+        "return_statement" => {
+            push(out, node.start_byte(), Event::Return(node));
+            push(out, node.start_byte(), Event::Jump(Jump::Return));
+        }
         "raise_statement" => push(out, node.start_byte(), Event::Jump(Jump::Raise)),
         "break_statement" => push(out, node.start_byte(), Event::Jump(Jump::Break)),
         "continue_statement" => push(out, node.start_byte(), Event::Jump(Jump::Continue)),
@@ -346,6 +354,12 @@ fn visit_loop<'t>(node: Node<'t>, src: &Source, out: &mut Vec<Marked<'t>>) {
         let mut names = Vec::new();
         bound_names(target, text, &mut names);
         bind(out, node.start_byte(), names);
+        if let Some(iterated) = node.child_by_field_name("right")
+            && target.kind() == "identifier"
+            && matches!(iterated.kind(), "identifier" | "call")
+        {
+            push(out, node.start_byte(), Event::Row(target, iterated));
+        }
     }
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
@@ -565,7 +579,7 @@ fn visit_with<'t>(node: Node<'t>, src: &Source, out: &mut Vec<Marked<'t>>) {
     }
 }
 
-fn written_names(lhs: &Lhs) -> Vec<&str> {
+pub(super) fn written_names(lhs: &Lhs) -> Vec<&str> {
     match lhs {
         Lhs::Single(name) | Lhs::Augmented(name) => vec![name],
         Lhs::Tuple(targets) => targets.iter().flat_map(TupleTarget::names).collect(),
@@ -578,6 +592,7 @@ struct Binding {
     shape: Option<Vec<String>>,
     carry: Option<usize>,
     items: Option<TupleItems>,
+    tree: Option<Tree>,
     dim: Option<String>,
 }
 
@@ -586,6 +601,7 @@ impl Binding {
         self == other
             || (self.carry == other.carry
                 && self.items == other.items
+                && self.tree == other.tree
                 && self.dim == other.dim
                 && matches!((&self.shape, &other.shape),
                     (Some(a), Some(b)) if shapes_canonically_equal(a, b)))
@@ -596,6 +612,7 @@ impl Binding {
             shape: None,
             carry: None,
             items: None,
+            tree: None,
             dim: None,
         }
     }
@@ -608,6 +625,7 @@ impl ShapeCtx<'_> {
             shape: self.scopes[scope].shapes.get(name).cloned(),
             carry: self.tuple_carries.get(&key).copied(),
             items: self.tuple_items.get(&key).cloned(),
+            tree: self.trees.get(&key).cloned(),
             dim: self.scalar_dims.get(&key).cloned(),
         }
     }
@@ -633,6 +651,11 @@ impl ShapeCtx<'_> {
             self.tuple_items.insert(key.clone(), items.clone());
         } else if !self.tuple_items.is_empty() {
             self.tuple_items.remove(&key);
+        }
+        if let Some(tree) = &binding.tree {
+            self.trees.insert(key.clone(), tree.clone());
+        } else if !self.trees.is_empty() {
+            self.trees.remove(&key);
         }
         match &binding.dim {
             Some(dim) => {
@@ -1089,7 +1112,48 @@ impl<'t> Replay<'t> {
                     ctx.evict_binding(scope, name);
                 }
             }
+            Event::Row(target, iterated) => {
+                let errors = ctx.errors.len();
+                let row = match rows_of(iterated, ctx) {
+                    Iterated::Array { row, .. } => Some(row),
+                    _ => super::split_piece(iterated, ctx),
+                };
+                ctx.errors.truncate(errors);
+                if let Some(row) = row
+                    && let Some(scope) = ctx.links.scope_index.lookup(byte).filter(|&s| s < ctx.scopes.len())
+                    && let Some(name) = ctx.text.get(target.byte_range())
+                {
+                    ctx.record_binding(scope, name, row, Some(target.start_position().row as u32), byte);
+                }
+            }
+            Event::Return(node) => self.read_return(node, ctx),
             Event::Done => {}
+        }
+    }
+
+    /// Read the value of a return statement in the state at its place. In a
+    /// loop, a name that the loop binds can hold the value of a later pass. The
+    /// statement may not run in this call, so its errors prove nothing.
+    fn read_return(&self, node: Node, ctx: &mut ShapeCtx) {
+        let here = ctx.links.scope_index.lookup(node.start_byte());
+        let Some(callee) = ctx.returned.as_ref().map(|(callee, _)| *callee).filter(|callee| here == Some(*callee)) else {
+            return;
+        };
+        let mut value = super::SpecializedReturn::default();
+        if let Some(returned) = node.named_child(0) {
+            let text = &ctx.text[returned.byte_range()];
+            let mentions = |name: &String| text.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word == name);
+            let changes = |open: &Open| {
+                matches!(open.kind, Kind::Loop { .. }) && open.scope == callee && binders(open.node, ctx.text, true).keys().any(mentions)
+            };
+            if !self.stack.iter().any(changes) {
+                let errors = ctx.errors.len();
+                value = super::returned_value(returned, ctx);
+                ctx.errors.truncate(errors);
+            }
+        }
+        if let Some((_, read)) = &mut ctx.returned {
+            read.push(value);
         }
     }
 

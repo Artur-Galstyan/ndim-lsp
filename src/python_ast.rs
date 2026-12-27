@@ -694,7 +694,7 @@ pub(crate) fn insert_target_names(target: Node, text: &str, out: &mut HashSet<St
 }
 
 /// `a, b = A(), B()`: each name with its call, when the targets are distinct
-/// names, each value is a call, the counts are equal, and no value reads a
+/// names, each value is a call or a subscript, the counts are equal, and no value reads a
 /// target (`a, b = f(b), g(a)` reads the old values).
 pub(crate) fn tuple_bound_calls<'t>(left: Node<'t>, right: Node<'t>, text: &str) -> Option<Vec<(String, Node<'t>)>> {
     if !matches!(left.kind(), "pattern_list" | "tuple_pattern") || !matches!(right.kind(), "expression_list" | "tuple") {
@@ -716,7 +716,7 @@ pub(crate) fn tuple_bound_calls<'t>(left: Node<'t>, right: Node<'t>, text: &str)
     }
     let fits = names.len() == values.len()
         && distinct.len() == names.len()
-        && values.iter().all(|v| v.kind() == "call")
+        && values.iter().all(|v| matches!(v.kind(), "call" | "subscript"))
         && !names.iter().any(|name| read.contains(name));
     fits.then(|| names.into_iter().zip(values).collect())
 }
@@ -968,110 +968,111 @@ pub(crate) fn visit_imports<'t>(
     };
 
     let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(query, node, text.as_bytes());
+    for statement in statements(node, &["import_statement", "import_from_statement"]) {
+        let mut matches = cursor.matches(query, statement, text.as_bytes());
+        while let Some(match_) = matches.next() {
+            if match_.pattern_index == 0 {
+                for capture in match_.captures {
+                    if capture.index == import_statement_idx {
+                        match capture.node.kind() {
+                            // `import a.b.c` binds `a` to the top package.
+                            "dotted_name" => {
+                                let dotted_name = node_text(capture.node, text)?;
+                                let (_, _, first) = plain_import_dotted_name_to_vec(&dotted_name)?;
+                                found(
+                                    capture.node,
+                                    first.clone(),
+                                    ImportPath {
+                                        dots: 0,
+                                        module: Vec::new(),
+                                        name: first,
+                                    },
+                                );
+                            }
+                            "aliased_import" => {
+                                let Some(name_child) = capture.node.child_by_field_name("name") else {
+                                    return Err("aliased_import missing name".to_string());
+                                };
+                                let dotted_name = node_text(name_child, text)?;
+                                let (module, name, _) = plain_import_dotted_name_to_vec(&dotted_name)?;
 
-    while let Some(match_) = matches.next() {
-        if match_.pattern_index == 0 {
-            for capture in match_.captures {
-                if capture.index == import_statement_idx {
-                    match capture.node.kind() {
-                        // `import a.b.c` binds `a` to the top package.
-                        "dotted_name" => {
-                            let dotted_name = node_text(capture.node, text)?;
-                            let (_, _, first) = plain_import_dotted_name_to_vec(&dotted_name)?;
-                            found(
-                                capture.node,
-                                first.clone(),
-                                ImportPath {
-                                    dots: 0,
-                                    module: Vec::new(),
-                                    name: first,
-                                },
-                            );
+                                let Some(alias_node) = capture.node.child_by_field_name("alias") else {
+                                    return Err("aliased_import missing alias".to_string());
+                                };
+                                let alias = node_text(alias_node, text)?;
+
+                                found(
+                                    capture.node,
+                                    alias,
+                                    ImportPath {
+                                        dots: 0,
+                                        module,
+                                        name,
+                                    },
+                                );
+                            }
+                            _ => {}
                         }
-                        "aliased_import" => {
-                            let Some(name_child) = capture.node.child_by_field_name("name") else {
-                                return Err("aliased_import missing name".to_string());
-                            };
-                            let dotted_name = node_text(name_child, text)?;
-                            let (module, name, _) = plain_import_dotted_name_to_vec(&dotted_name)?;
-
-                            let Some(alias_node) = capture.node.child_by_field_name("alias") else {
-                                return Err("aliased_import missing alias".to_string());
-                            };
-                            let alias = node_text(alias_node, text)?;
-
-                            found(
-                                capture.node,
-                                alias,
-                                ImportPath {
-                                    dots: 0,
-                                    module,
-                                    name,
-                                },
-                            );
-                        }
-                        _ => {}
                     }
                 }
-            }
-        } else if match_.pattern_index == 1 {
-            let mut module: Vec<String> = Vec::new();
-            let mut name = String::new();
-            let mut alias = String::new();
-            let mut dots = 0;
-            for capture in match_.captures {
-                if capture.index == module_name_idx {
-                    let n = capture.node;
-                    match n.kind() {
-                        "dotted_name" => {
-                            let identifier =
-                                node_text(n, text)?;
-                            module = identifier.split(".").map(|f| f.to_string()).collect();
-                        }
-                        "relative_import" => {
-                            let mut child_cursor = n.walk();
-                            for child in n.named_children(&mut child_cursor) {
-                                match child.kind() {
-                                    "import_prefix" => {
-                                        let prefix = node_text(child, text)?;
-                                        dots = prefix.len();
+            } else if match_.pattern_index == 1 {
+                let mut module: Vec<String> = Vec::new();
+                let mut name = String::new();
+                let mut alias = String::new();
+                let mut dots = 0;
+                for capture in match_.captures {
+                    if capture.index == module_name_idx {
+                        let n = capture.node;
+                        match n.kind() {
+                            "dotted_name" => {
+                                let identifier =
+                                    node_text(n, text)?;
+                                module = identifier.split(".").map(|f| f.to_string()).collect();
+                            }
+                            "relative_import" => {
+                                let mut child_cursor = n.walk();
+                                for child in n.named_children(&mut child_cursor) {
+                                    match child.kind() {
+                                        "import_prefix" => {
+                                            let prefix = node_text(child, text)?;
+                                            dots = prefix.len();
+                                        }
+                                        "dotted_name" => {
+                                            let dotted = node_text(child, text)?;
+                                            module = dotted.split(".").map(|f| f.to_string()).collect();
+                                        }
+                                        _ => {}
                                     }
-                                    "dotted_name" => {
-                                        let dotted = node_text(child, text)?;
-                                        module = dotted.split(".").map(|f| f.to_string()).collect();
-                                    }
-                                    _ => {}
                                 }
                             }
+                            _ => {}
                         }
-                        _ => {}
-                    }
-                } else if capture.index == name_idx {
-                    let n = capture.node;
-                    match n.kind() {
-                        "dotted_name" => {
-                            name = node_text(n, text)?;
-                            alias = name.clone();
-                        }
-                        "aliased_import" => {
-                            let Some(alias_child_node) = n.child_by_field_name("alias") else {
-                                return Err("aliased_import has no alias field".to_string());
-                            };
-                            alias = node_text(alias_child_node, text)?;
+                    } else if capture.index == name_idx {
+                        let n = capture.node;
+                        match n.kind() {
+                            "dotted_name" => {
+                                name = node_text(n, text)?;
+                                alias = name.clone();
+                            }
+                            "aliased_import" => {
+                                let Some(alias_child_node) = n.child_by_field_name("alias") else {
+                                    return Err("aliased_import has no alias field".to_string());
+                                };
+                                alias = node_text(alias_child_node, text)?;
 
-                            let Some(dotted_name_idx) = n.child_by_field_name("name") else {
-                                return Err("aliased_import has no name field".to_string());
-                            };
-                            let dotted_name = node_text(dotted_name_idx, text)?;
-                            name = dotted_name;
+                                let Some(dotted_name_idx) = n.child_by_field_name("name") else {
+                                    return Err("aliased_import has no name field".to_string());
+                                };
+                                let dotted_name = node_text(dotted_name_idx, text)?;
+                                name = dotted_name;
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
-            }
 
-            found(match_.captures[0].node, alias, ImportPath { dots, module, name });
+                found(match_.captures[0].node, alias, ImportPath { dots, module, name });
+            }
         }
     }
 
@@ -1252,22 +1253,31 @@ pub fn extract_self_attr_calls(node: Node, text: &str) -> Result<Vec<CallInfo>, 
     Ok(result)
 }
 
-/// Byte ranges of every `class_definition` in the tree (DFS, includes
-/// nested). Shared with `layers.rs`.
-pub(crate) fn class_ranges(node: Node) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
-    let mut stack = vec![node];
-    while let Some(n) = stack.pop() {
-        if n.kind() == "class_definition" {
-            ranges.push((n.start_byte(), n.end_byte()));
+/// The statements of `kinds` under `root`, nested ones included, in source
+/// order. An expression holds no statement, so the walk leaves it out; text
+/// that does not parse can hold one anywhere.
+fn statements<'t>(root: Node<'t>, kinds: &[&str]) -> Vec<Node<'t>> {
+    let mut found = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let kind = node.kind();
+        if kinds.contains(&kind) {
+            found.push(node);
         }
-        for i in (0..n.child_count()).rev() {
-            if let Some(c) = n.child(i as u32) {
-                stack.push(c);
-            }
+        if matches!(kind, "expression_statement" | "return_statement" | "parameters" | "identifier" | "comment") && !node.has_error() {
+            continue;
         }
+        let from = stack.len();
+        stack.extend(node.named_children(&mut node.walk()));
+        stack[from..].reverse();
     }
-    ranges
+    found
+}
+
+/// Byte ranges of every `class_definition` in the tree. Shared with
+/// `layers.rs`.
+pub(crate) fn class_ranges(node: Node) -> Vec<(usize, usize)> {
+    statements(node, &["class_definition"]).iter().map(|class| (class.start_byte(), class.end_byte())).collect()
 }
 
 /// Innermost class range containing `byte`; whole file if none. Shared with
@@ -1333,19 +1343,7 @@ impl ClassSummary {
     /// Every `class_definition` under `root`, nested ones included, in
     /// source order.
     pub(crate) fn collect(root: Node, text: &str) -> Vec<Self> {
-        let mut classes = Vec::new();
-        let mut stack = vec![root];
-        while let Some(n) = stack.pop() {
-            if n.kind() == "class_definition" {
-                classes.push(Self::of(n, text));
-            }
-            for i in (0..n.child_count()).rev() {
-                if let Some(c) = n.child(i as u32) {
-                    stack.push(c);
-                }
-            }
-        }
-        classes
+        statements(root, &["class_definition"]).into_iter().map(|class| Self::of(class, text)).collect()
     }
 
     fn of(class: Node, text: &str) -> Self {
@@ -2030,33 +2028,28 @@ pub(crate) fn add_int_field_aliases(
     writes: &[SelfAttrWrite],
     aliases: &mut HashMap<String, Vec<ScopedSelfAttrAlias>>,
 ) {
-    const QUERY_STRING: &str = r#"
-        (class_definition body: (block (expression_statement
-          (assignment left: (identifier) @name type: (type) @type)))) @class
-    "#;
-    static QUERY: LazyLock<Query> = LazyLock::new(|| {
-        Query::new(&tree_sitter_python::LANGUAGE.into(), QUERY_STRING).expect("static query")
-    });
-    let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(&QUERY, root, text.as_bytes());
-    while let Some(m) = matches.next() {
-        let capture = |name: &str| {
-            let index = QUERY.capture_index_for_name(name)?;
-            m.captures.iter().find(|capture| capture.index == index).map(|capture| capture.node)
-        };
-        let (Some(name), Some(kind), Some(class)) = (capture("name"), capture("type"), capture("class")) else {
-            continue;
-        };
+    for class in statements(root, &["class_definition"]) {
         let range = (class.start_byte(), class.end_byte());
-        let name = &text[name.byte_range()];
-        if &text[kind.byte_range()] != "int" || writes.iter().any(|write| write.class == range && write.attr == name) {
+        let Some(body) = class.child_by_field_name("body") else {
             continue;
+        };
+        for statement in body.named_children(&mut body.walk()).filter(|statement| statement.kind() == "expression_statement") {
+            for assignment in statement.named_children(&mut statement.walk()).filter(|child| child.kind() == "assignment") {
+                let field = |name: &str| assignment.child_by_field_name(name);
+                let Some((left, kind)) = field("left").filter(|left| left.kind() == "identifier").zip(field("type")) else {
+                    continue;
+                };
+                let name = &text[left.byte_range()];
+                if &text[kind.byte_range()] != "int" || writes.iter().any(|write| write.class == range && write.attr == name) {
+                    continue;
+                }
+                aliases.entry(name.to_string()).or_default().push(ScopedSelfAttrAlias {
+                    class_start: range.0,
+                    class_end: range.1,
+                    value: name.to_string(),
+                });
+            }
         }
-        aliases.entry(name.to_string()).or_default().push(ScopedSelfAttrAlias {
-            class_start: range.0,
-            class_end: range.1,
-            value: name.to_string(),
-        });
     }
 }
 

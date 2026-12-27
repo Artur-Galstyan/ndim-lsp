@@ -10,6 +10,7 @@ mod names;
 
 use names::{Dsu, NameSet, link_units, name_hash};
 
+use crate::analysis::trees::writes_dicts;
 use crate::imports::{
     ImportMap, ImportRegion, ImportScopes, Rebound, import_maps, import_regions, rebound_names,
 };
@@ -1141,7 +1142,10 @@ impl UnitMemo {
 
         let mut env = 0;
         let plan = if propagate_memo_enabled() {
-            let built = PropPlan::build(old, &mut units, &found, &layer_hit, digest, root.is_error(), cache);
+            // What a statement anywhere in the file says about each container and
+            // each object.
+            let writes = u64::from(writes_dicts(text)) | u64::from(text.contains("setattr") || text.contains("__dict__")) << 1;
+            let built = PropPlan::build(old, &mut units, &found, &layer_hit, digest ^ writes, root.is_error(), cache);
             stats.replayed_units = built.plan.replay.iter().flatten().count();
             stats.propagate_full = stats.replayed_units == 0;
             env = built.env;
@@ -1215,6 +1219,8 @@ impl Segment {
 /// owns, and the files on disk it looked at.
 pub(crate) struct PropRecord {
     phases: [Segment; 2],
+    /// The hints of the bodies that a known call gives shapes.
+    body_hints: Arc<Vec<AssignmentShape>>,
     /// The final shapes of the function scopes of the unit.
     scopes: Arc<Vec<HashMap<String, Vec<String>>>>,
     /// The final shape, if any, of each module name the unit assigns.
@@ -1230,7 +1236,12 @@ impl PropRecord {
     }
 
     fn moved(&self, by: Delta<'_>, rows: bool) -> Self {
+        let mut body_hints = self.body_hints.clone();
+        if rows {
+            Arc::make_mut(&mut body_hints).shift(by);
+        }
         Self {
+            body_hints,
             phases: [self.phases[0].moved(by, rows), self.phases[1].moved(by, rows)],
             scopes: self.scopes.clone(),
             module: self.module.clone(),
@@ -1242,6 +1253,7 @@ impl PropRecord {
 /// What the propagation pass made of one unit it ran.
 pub(crate) struct UnitRun {
     pub(crate) phases: [Segment; 2],
+    pub(crate) body_hints: Arc<Vec<AssignmentShape>>,
     pub(crate) deps: [Option<Deps>; 2],
 }
 
@@ -1461,11 +1473,13 @@ impl PropPlan {
             let (first, last) = (self.first_scope[i], self.first_scope[i + 1]);
             let mut phases = run.phases;
             let mut deps = run.deps;
+            let mut body_hints = run.body_hints;
             // A record whose positions no unit holds could not be moved to
             // the next text.
             match &identity {
                 Some(table) => {
                     phases.iter_mut().for_each(|p| p.check(Delta::by_unit(table)));
+                    Arc::make_mut(&mut body_hints).shift(Delta::by_unit(table));
                     if table.is_bad() {
                         deps = [None, None];
                     }
@@ -1474,6 +1488,7 @@ impl PropPlan {
             }
             records.push(Arc::new(PropRecord {
                 phases,
+                body_hints,
                 scopes: Arc::new(scopes[first..last].iter().map(|s| s.shapes.clone()).collect()),
                 module: Arc::new(
                     self.syntax[i]
@@ -1508,6 +1523,9 @@ impl PropPlan {
                 applications.extend(segment.applications.iter().cloned());
                 assignments.extend(segment.assignments.iter().cloned());
             }
+        }
+        for record in &records {
+            assignments.extend(record.body_hints.iter().cloned());
         }
         for (unit, record) in next.units.iter_mut().zip(records) {
             unit.prop = Some(record);

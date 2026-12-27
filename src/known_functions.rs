@@ -4,12 +4,15 @@ use crate::layers::{UNPROVEN_DIM, string_text};
 use crate::types::*;
 
 mod jax;
+mod library;
+pub use library::Library;
+pub(crate) use library::{Reading, generator_rule};
 pub(crate) use jax::{compute_qr_multiply_shapes, compute_top_k_shape};
 
 pub fn classify_known_function(target: &ResolvedTarget) -> Option<KnownFunction> {
     let (name, module) = target.parts.split_last()?;
 
-    if let Some(function) = jax::classify(module, name) {
+    if let Some(function) = jax::classify(module, name).or_else(|| library::classify(module, name)) {
         return Some(function);
     }
 
@@ -239,7 +242,7 @@ pub fn classify_known_function(target: &ResolvedTarget) -> Option<KnownFunction>
     if module == ["jax", "numpy", "fft"] || module == ["numpy", "fft"] || module == ["torch", "fft"]
     {
         return match name.as_str() {
-            "fft" | "ifft" | "fft2" | "ifft2" | "fftn" | "ifftn" => Some(KnownFunction::Fft),
+            "fft2" | "ifft2" | "fftn" | "ifftn" => Some(KnownFunction::Fft),
             "fftshift" | "ifftshift" => Some(KnownFunction::Copy),
             _ => None,
         };
@@ -289,8 +292,11 @@ pub fn classify_known_function(target: &ResolvedTarget) -> Option<KnownFunction>
         let at = match name.as_str() {
             "normal" | "uniform" | "randint" | "exponential" | "gumbel" | "laplace" | "logistic" | "cauchy"
             | "rademacher" | "bits" => 1,
-            "bernoulli" | "gamma" | "poisson" => 2,
-            "truncated_normal" | "beta" => 3,
+            "maxwell" => 1,
+            "bernoulli" | "gamma" | "loggamma" | "poisson" | "lognormal" | "geometric" | "rayleigh" | "chisquare" | "t" | "pareto"
+            | "wald" => 2,
+            "truncated_normal" | "beta" | "binomial" | "f" => 3,
+            "triangular" => 4,
             _ => return None,
         };
         return Some(KnownFunction::Sampler { at, numpy: false, spread: false });
@@ -300,9 +306,8 @@ pub fn classify_known_function(target: &ResolvedTarget) -> Option<KnownFunction>
         return match name.as_str() {
             "rand" | "randn" => Some(KnownFunction::Sampler { at: 0, numpy: true, spread: true }),
             "random" | "random_sample" | "sample" | "standard_normal" => sampler(0),
-            "uniform" | "normal" | "randint" | "lognormal" | "laplace" | "beta" | "gamma" => sampler(2),
-            "exponential" | "poisson" => sampler(1),
-            _ => None,
+            "randint" => sampler(2),
+            _ => library::numpy_distribution(name),
         };
     }
 
@@ -1243,6 +1248,7 @@ fn apply_known_rule(
         KnownFunction::Cumsum | KnownFunction::Cumprod => apply_known_along_axis(args, shapes, true),
         KnownFunction::Argsort | KnownFunction::Sort => apply_known_along_axis(args, shapes, false),
         KnownFunction::Arange => apply_known_arange(args),
+        KnownFunction::Library(library) => Ok(library::apply(library, args, shapes)),
         KnownFunction::Linspace | KnownFunction::Logspace | KnownFunction::TorchLinspace => {
             apply_known_linspace(function, args, shapes)
         }
@@ -1738,7 +1744,7 @@ pub(crate) fn apply_known_einops(
         // Composite group: solve at most one unknown factor by division.
         let mut unknown: Option<&String> = None;
         let mut known_product: usize = 1;
-        let mut knowns_concrete = true;
+        let mut names = "1".to_string();
         for factor in group {
             let value = if factor == "1" {
                 Some("1".to_string())
@@ -1748,18 +1754,23 @@ pub(crate) fn apply_known_einops(
             match value {
                 Some(v) => match v.parse::<usize>() {
                     Ok(n) => known_product *= n,
-                    Err(_) => knowns_concrete = false,
+                    Err(_) => names = multiply_dim(&names, &v),
                 },
                 None if unknown.is_none() => unknown = Some(factor),
                 None => return Ok(None),
             }
         }
         if let Some(factor) = unknown {
-            if !knowns_concrete || known_product == 0 {
+            if known_product == 0 {
                 return Ok(None);
             }
-            let Ok(d) = dim.parse::<usize>() else {
-                return Ok(None);
+            let known = multiply_dim(&names, &known_product.to_string());
+            let (Ok(d), "1") = (dim.parse::<usize>(), names.as_str()) else {
+                if !is_named_size(dim) || !is_named_size(&known) {
+                    return Ok(None);
+                }
+                bound.insert(factor.clone(), format!("{}//{}", operand_text(dim), operand_text(&known)));
+                continue;
             };
             if d % known_product != 0 {
                 return Err(format!(
@@ -2779,6 +2790,9 @@ fn apply_known_shape_constructor(
     if let Some(array) = value.trim().strip_suffix(".shape") {
         return Ok(shapes.shape(array).filter(|shape| !shape.iter().any(|dim| is_variadic_dim(dim))).cloned());
     }
+    if value.trim() == "()" {
+        return Ok(Some(Vec::new()));
+    }
     Ok(parse_shape_value(value))
 }
 
@@ -2884,27 +2898,45 @@ fn apply_known_arange(args: &[CallArgument]) -> Result<Option<Vec<String>>, Stri
         // Above 2^53 a float does not hold each integer.
         return Ok((step != 0.0 && length < 9.0e15).then(|| vec![(length.max(0.0) as u64).to_string()]));
     }
-    // A float next to a name: the length is not a sum of the two.
-    let is_float = |value: &str| value.parse::<isize>().is_err() && value.parse::<f64>().is_ok();
-    if [&start, &stop, &step].into_iter().any(|value| is_float(value)) {
+    // The result always has one axis. Its length is unknown for a float next
+    // to a name, for a true division, and for the result of a call.
+    let unknown = Ok(Some(vec![UNKNOWN_DIM.to_string()]));
+    let no_size = |value: &str| {
+        (value.parse::<isize>().is_err() && value.parse::<f64>().is_ok())
+            || value.contains(UNKNOWN_DIM)
+            || value.contains("__synth_")
+            || value.contains("float(")
+            || value.replace("//", "").contains('/')
+    };
+    if step == "0" {
         return Ok(None);
+    }
+    if [&start, &stop, &step].into_iter().any(|value| no_size(value)) {
+        return unknown;
     }
     if step != "1" {
         // `ceil((stop - start) / step)` also for a stop that is no integer.
         let step = step.parse::<u64>().ok().filter(|_| start == "0" && is_named_size(&stop) && !stop.contains(FREE_DIM));
-        return Ok(step.map(|step| vec![format!("{FREE_DIM}ceil({}/{step})", factor_text(&stop))]));
+        return Ok(Some(vec![step.map_or(UNKNOWN_DIM.to_string(), |step| format!("{FREE_DIM}ceil({}/{step})", factor_text(&stop)))]));
     }
     if start == "0" {
         return Ok(Some(vec![stop]));
     }
     // `arange(n, 0)` is empty, not `0-n`.
     if stop.parse::<i64>().is_ok() {
-        return Ok(None);
+        return unknown;
     }
-    Ok(Some(vec![match start.parse::<i64>() {
+    // `arange(a, a + 5)` has 5 items.
+    let plain = |text: &str| text.split_whitespace().collect::<String>();
+    let rest = plain(&stop).strip_prefix(&plain(&start)).and_then(|rest| rest.strip_prefix('+')).map(str::to_string);
+    if let Some(items) = rest.filter(|items| items.parse::<u64>().is_ok()) {
+        return Ok(Some(vec![items]));
+    }
+    let length = match start.parse::<i64>() {
         Ok(start) if start < 0 => format!("{stop}+{}", start.unsigned_abs()),
-        _ => format!("{stop}-{start}"),
-    }]))
+        _ => format!("{stop}-{}", factor_text(&start)),
+    };
+    Ok(Some(vec![length]))
 }
 
 /// `linspace(start, stop, num)`: numpy and jax give `[num, *broadcast(start,
@@ -4020,9 +4052,8 @@ fn size_argument(value: &str, shapes: &dyn ShapeLookup, one_integer: bool) -> Op
     (one_integer && value.parse::<u64>().is_ok()).then(|| vec![value.to_string()])
 }
 
-/// A random sampler (`KnownFunction::Sampler`). With no size, the result is
-/// a scalar only when each parameter of the distribution is a number: an
-/// array parameter gives its own shape to the result.
+/// A random sampler (`KnownFunction::Sampler`). With no size, the parameters
+/// of the distribution broadcast: only numbers give a scalar.
 fn apply_known_sampler(
     args: &[CallArgument],
     shapes: &dyn ShapeLookup,
@@ -4043,23 +4074,37 @@ fn apply_known_sampler(
         return Ok((sizes && args.len() == positional.len()).then_some(positional));
     }
     let size = args.iter().find_map(|arg| match arg {
-        CallArgument::Keyword { name, value } if name == "shape" || name == "size" => Some(value.as_str()),
+        // `shape` is a parameter of the numpy gamma distribution.
+        CallArgument::Keyword { name, value } if name == "size" || (name == "shape" && !numpy) => Some(value.as_str()),
         _ => None,
     });
     match size.or(positional.get(at).map(String::as_str)).filter(|size| size.trim() != "None") {
-        Some(size) => Ok(size_argument(size, shapes, numpy)),
+        Some(size) => Ok(size_argument(size, shapes, true)),
         None => {
             // The first argument of jax is the key.
             let parameters = positional.iter().skip(usize::from(!numpy)).map(String::as_str);
             let keywords = args.iter().filter_map(|arg| match arg {
                 CallArgument::Keyword { name, value }
-                    if !matches!(name.as_str(), "dtype" | "key" | "shape" | "size" | "mode" | "out_sharding") =>
+                    if !matches!(name.as_str(), "dtype" | "key" | "size" | "mode" | "method" | "out_sharding")
+                        && (numpy || name != "shape") =>
                 {
                     Some(value.as_str())
                 }
                 _ => None,
             });
-            Ok(parameters.chain(keywords).all(is_number_text).then(Vec::new))
+            // The parameters broadcast. A jax sampler with the default
+            // `shape=()` refuses an array.
+            let mut output = Vec::new();
+            for value in parameters.chain(keywords).filter(|value| value.trim() != "None") {
+                let Some(shape) = library::operand_shape(value, shapes).filter(|shape| numpy || at > 1 || shape.is_empty()) else {
+                    return Ok(None);
+                };
+                let Ok(broadcast) = broadcast_two_shapes(&output, &shape) else {
+                    return Ok(None);
+                };
+                output = broadcast;
+            }
+            Ok(Some(output))
         }
     }
 }
@@ -4600,6 +4645,10 @@ fn apply_reduction(
     // `logsumexp(a, axis, b, keepdims, return_sign)` gives a tuple with the sign.
     let sign_at = if (axis_at, keepdims_at, q_at) == (1, Some(3), None) { 4 } else { usize::MAX };
     if !flag_unset(args, sign_at, "return_sign") {
+        return Ok(None);
+    }
+    // Its factor `b` broadcasts with the input. torch `std` has a flag there.
+    if sign_at == 4 && nth_positional_or_keyword(args, 2, &["b"]).is_some_and(|b| b.trim() != "None" && parse_bool(b).is_none()) {
         return Ok(None);
     }
 
@@ -5884,21 +5933,14 @@ fn apply_known_append(
     args: &[CallArgument],
     shapes: &dyn ShapeLookup,
 ) -> Result<Option<Vec<String>>, String> {
-    let values = positional_arg_values(args);
-    if values.len() < 2 {
-        return Ok(None);
-    }
-    let Some(arr_shape) = shapes.shape(&values[0]) else {
+    let operand = |at: usize, name: &str| library::operand_shape(nth_positional_or_keyword(args, at, &[name])?, shapes);
+    let (Some(arr_shape), Some(val_shape)) = (operand(0, "arr"), operand(1, "values")) else {
         return Ok(None);
     };
-    let Some(val_shape) = shapes.shape(&values[1]) else {
-        return Ok(None);
-    };
-    let axis_raw = nth_positional_or_keyword(args, 2, &["axis"]);
-    match axis_raw {
+    match nth_positional_or_keyword(args, 2, &["axis"]).filter(|axis| axis.trim() != "None") {
         None => {
-            let a = flattened_dim(arr_shape);
-            let b = flattened_dim(val_shape);
+            let a = flattened_dim(&arr_shape);
+            let b = flattened_dim(&val_shape);
             Ok(Some(vec![concat_dim(&[a, b])]))
         }
         Some(raw) => {
@@ -5906,7 +5948,7 @@ fn apply_known_append(
                 return Ok(None);
             };
             let axis = normalize_axis(axis, arr_shape.len(), "append")?;
-            concat_shapes_along_axis(&[arr_shape.clone(), val_shape.clone()], axis)
+            concat_shapes_along_axis(&[arr_shape, val_shape], axis)
         }
     }
 }
@@ -6404,6 +6446,10 @@ pub fn tuple_outputs(
                 _ => vec![None, None],
             };
             Some([solution, None].into_iter().chain(sizes).collect())
+        }
+        KnownFunction::LaxTopK => {
+            let shape = compute_top_k_shape(args, shapes).ok()??;
+            Some(vec![Some(shape.clone()), Some(shape)])
         }
         KnownFunction::Histogram => {
             if !only_keywords(args, &["a", "bins", "range", "density", "weights"]) {

@@ -1033,6 +1033,75 @@ fn an_edit_of_a_write_reaches_a_slice_stop() {
 }
 
 #[test]
+fn an_edit_of_a_class_or_an_annotation_reaches_a_field_read() {
+    let base = r#"from typing import NamedTuple
+import jax.numpy as jnp
+from jaxtyping import Array, Float
+
+SIZE = 4
+
+class Batch(NamedTuple):
+    points: Float[Array, "n 2"]
+
+class Other(NamedTuple):
+    points: Float[Array, "n 3 3"]
+
+def make(n: int) -> Batch:
+    return Batch(points=jnp.zeros((n, 2)))
+
+def edge(n: int = SIZE) -> Float[Array, "n"]:
+    return jnp.zeros(n)
+
+def pad():
+    a = jnp.zeros((3, 4))
+    b = a + 1
+    c = b * 2
+    return c
+
+batch = make(8)
+
+def reader():
+    y = batch.points
+    return y
+
+def typed(given: Batch):
+    z = given.points[0]
+    return z
+
+side = edge()
+"#;
+    let reads = |analysis: &LayerShapeAnalysis| {
+        let of = |name: &str| analysis.assignment_shapes.iter().find(|hint| hint.name == name).map(|hint| hint.shape.join(" "));
+        ["y", "z", "side"].map(of)
+    };
+    let some = |text: &str| Some(text.to_string());
+    for (from, to, want) in [
+        ("\"n 2\"", "\"n 5 6\"", [some("n 5 6"), some("5 6"), some("4")]),
+        ("points: Float[Array, \"n 2\"]", "points: int", [None, None, some("4")]),
+        ("-> Batch", "-> Other", [some("n 3 3"), some("2"), some("4")]),
+        ("-> Batch", "", [None, some("2"), some("4")]),
+        ("given: Batch", "given: Other", [some("n 2"), some("3 3"), some("4")]),
+        ("SIZE = 4", "SIZE = 6", [some("n 2"), some("2"), some("6")]),
+        ("SIZE = 4", "SIZE = 4\nn = str(1)", [some("? 2"), some("2"), some("4")]),
+        ("    c = b * 2\n", "    c = b * 2\n    c.points = 1\n", [None, None, some("4")]),
+        ("    c = b * 2\n", "    c = b * 2\n    setattr(c, \"points\", 1)\n", [None, None, some("4")]),
+    ] {
+        // The function gives what its annotation says, so that the source is true.
+        let edited = match to {
+            "-> Other" => base.replacen("Batch(points=jnp.zeros((n, 2)))", "Other(points=jnp.zeros((n, 3, 3)))", 1),
+            _ if to.contains("5 6") => base.replacen("(n, 2)", "(n, 5, 6)", 1),
+            _ => base.to_string(),
+        };
+        let edited = edited.replacen(from, to, 1);
+        for (old, new) in [(base, edited.as_str()), (edited.as_str(), base)] {
+            let (memoized, fresh) = memo_and_fresh(old, new);
+            assert_eq!(first_analysis_difference(&memoized, &fresh), None, "{to}");
+        }
+        assert_eq!(reads(&memo_and_fresh(base, &edited).0), want, "{to}");
+    }
+}
+
+#[test]
 fn an_edit_of_a_class_body_reaches_the_function_around_it() {
     let body = |line: &str| {
         format!("import torch\n\ndef h():\n    f = torch.zeros(3, 4)\n    class C:\n        nonlocal f\n{line}    y = f\n")
@@ -1062,6 +1131,33 @@ fn memo_and_fresh(old: &str, new: &str) -> (LayerShapeAnalysis, LayerShapeAnalys
     (memoized, analyze_layer_shapes(tree.root_node(), new, &[], read, 5, None).unwrap())
 }
 
+/// A write anywhere in the file can change each dict and each config object.
+#[test]
+fn an_edit_of_a_write_reaches_the_containers() {
+    let base = "from dataclasses import dataclass\nimport jax.numpy as jnp\n\n\n@dataclass\nclass Config:\n    n: int = 4\n\n\ndef init(m):\n    return {\"w\": jnp.zeros((m, 3))}\n\n\ndef use(params, sel):\n    y = params[\"w\"] * 2\n    z = y[sel]\n    return z\n\n\ndef other():\n    return 1\n\n\ndef sized():\n    cfg = Config()\n    s = jnp.zeros((cfg.n, 2))\n    return s\n\n\np = use(init(5), jnp.arange(2))\n";
+    let shape_of = |analysis: &LayerShapeAnalysis, name: &str| {
+        analysis.assignment_shapes.iter().find(|hint| hint.name == name).map(|hint| hint.shape.join(" "))
+    };
+    for (from, to, name, before, after) in [
+        ("return 1", "d = {}\n    d[\"a\"] = 1", "y", Some("5 3"), None),
+        ("return 1", "d = {}\n    d[\"a\"] = 1", "p", Some("2 3"), None),
+        ("init(5)", "init(6)", "y", Some("5 3"), Some("6 3")),
+        ("jnp.arange(2)", "jnp.arange(5) > 2", "p", Some("2 3"), Some("? 3")),
+        ("(m, 3)", "(m, 8)", "y", Some("5 3"), Some("5 8")),
+        ("n: int = 4", "n: int = 6", "s", Some("4 2"), Some("6 2")),
+        ("return 1", "q = Config()\n    q.n = 3", "s", Some("4 2"), Some("cfg.n 2")),
+        ("return 1", "setattr(thing, name, 3)", "s", Some("4 2"), Some("cfg.n 2")),
+    ] {
+        let edited = base.replacen(from, to, 1);
+        assert_ne!(base, edited);
+        for (old, new, want) in [(base, edited.as_str(), after), (edited.as_str(), base, before)] {
+            let (memoized, fresh) = memo_and_fresh(old, new);
+            assert_eq!(first_analysis_difference(&memoized, &fresh), None, "{from} -> {to}");
+            assert_eq!(shape_of(&memoized, name).as_deref(), want, "{name}: {from} -> {to}");
+        }
+    }
+}
+
 #[test]
 fn a_root_error_node_keeps_the_branch_merge() {
     let text = format!("{BRANCH}{ROOT_ERROR}");
@@ -1080,5 +1176,34 @@ fn an_edit_that_changes_the_root_kind_reaches_every_unit() {
     for (old, new) in [(&clean, &broken), (&broken, &clean)] {
         let (memoized, fresh) = memo_and_fresh(old, new);
         assert_eq!(first_analysis_difference(&memoized, &fresh), None, "{old}\n->\n{new}");
+    }
+}
+
+/// The hints of a body depend on all its calls, and on the module or the
+/// object that a call passes.
+#[test]
+fn an_edit_of_one_call_reaches_the_called_body() {
+    let base = "import equinox as eqx\nimport jax\nimport jax.numpy as jnp\nfrom typing import NamedTuple\n\n\nclass Net(eqx.Module):\n    lin: eqx.nn.Linear\n\n    def __init__(self, n):\n        self.lin = eqx.nn.Linear(5, n, key=jax.random.PRNGKey(0))\n\n    def __call__(self, x):\n        return self.lin(x)\n\n\nclass Batch(NamedTuple):\n    raw: jax.Array\n\n\ndef body(v, s=2.0):\n    w = v * s\n    return w\n\n\ndef first():\n    return body(jnp.zeros((4, 3)))\n\n\ndef second():\n    return body(jnp.zeros((4, 3)))\n\n\ndef loss(model, v):\n    out = jax.vmap(model)(v)\n    return out\n\n\ndef read(batch):\n    y = batch.raw * 2\n    return y\n\n\np = loss(Net(7), jnp.zeros((4, 5)))\nb = Batch(jnp.zeros((8, 2)))\nq = read(b)\n";
+    let shape_of = |analysis: &LayerShapeAnalysis, name: &str| {
+        analysis.assignment_shapes.iter().find(|hint| hint.name == name).map(|hint| hint.shape.join(" "))
+    };
+    let second = "def second():\n    return body(jnp.zeros((4, 3)))";
+    for (from, to, name, before, after) in [
+        (second, "def second():\n    return body(jnp.zeros((9, 3)))", "w", "4 3", Some("? 3")),
+        (second, "def second():\n    return body(jnp.zeros((3,)))", "w", "4 3", None),
+        (second, "def second():\n    return body(jnp.zeros((4, 3)), jnp.ones((6, 1, 1)))", "w", "4 3", None),
+        (second, "def second():\n    return 1", "w", "4 3", Some("4 3")),
+        ("Net(7)", "Net(9)", "out", "4 7", Some("4 9")),
+        ("Net(7)", "Net(9)", "p", "4 7", Some("4 9")),
+        ("jnp.zeros((8, 2))", "jnp.zeros((6, 2))", "y", "8 2", Some("6 2")),
+        ("import jax\n", "import jax\n\n\n", "w", "4 3", Some("4 3")),
+    ] {
+        let edited = base.replacen(from, to, 1);
+        assert_ne!(base, edited);
+        for (old, new, want) in [(base, edited.as_str(), after), (edited.as_str(), base, Some(before))] {
+            let (memoized, fresh) = memo_and_fresh(old, new);
+            assert_eq!(first_analysis_difference(&memoized, &fresh), None, "{from} -> {to}");
+            assert_eq!(shape_of(&memoized, name).as_deref(), want, "{name}: {from} -> {to}");
+        }
     }
 }

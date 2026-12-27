@@ -226,7 +226,8 @@ fn a_call_gives_a_return_shape_only_for_a_proven_axis() {
     let dims = |dims: &[&str]| Some(dims.iter().map(|dim| dim.to_string()).collect::<Vec<_>>());
     assert_eq!(result("*c n", "n", "a b d"), dims(&["d"]));
     assert_eq!(result("n *c", "n", "a b d"), dims(&["a"]));
-    assert_eq!(result("*c n", "*c n", "a b d"), None);
+    assert_eq!(result("*c n", "*c n", "a b d"), dims(&["a", "b", "d"]));
+    assert_eq!(result("*c n", "*c n", "d"), dims(&["d"]));
     assert_eq!(result("*c n", "*c n", "a d"), dims(&["a", "d"]));
     assert_eq!(result("*c n", "*c n", "*b d"), dims(&["*b", "d"]));
     assert_eq!(result("p n", "p n", "*b d"), dims(&["?", "d"]));

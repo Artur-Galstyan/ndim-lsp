@@ -11519,13 +11519,16 @@ mod unpack_and_broadcast_tests {
     }
 
     #[test]
-    fn test_unpacking_a_seeded_untyped_parameter_stays_unknown() {
+    fn test_unpacking_a_seeded_untyped_parameter_gives_the_rows_of_an_array() {
         let code = format!(
             "{HEADER}def g(p):\n    a, b = p\n    return a\n\ndef f(x: Float[Array, \"2 4\"]):\n    r = g(x)\n"
         );
         let analysis = analyze(&code);
-        assert_eq!(find_shape(&analysis, "a"), None);
-        assert_eq!(find_shape(&analysis, "b"), None);
+        assert_eq!(find_shape(&analysis, "a"), Some(&shape(&["4"])));
+        assert_eq!(find_shape(&analysis, "b"), Some(&shape(&["4"])));
+        // The argument is not proven one array.
+        let open = analyze(&code.replace("r = g(x)", "r = g(jnp.linalg.qr(x))"));
+        assert_eq!(find_shape(&open, "a"), None);
     }
 
     #[test]
@@ -15912,7 +15915,6 @@ mod size_soundness_tests {
         let run = |lines: &str| y_of(&format!("def g(c, b: bool, f: float):\n    x = jnp.zeros((3, 4))\n{lines}"));
         for index in [
             "i",
-            "x > 0",
             "c()",
             "i, 1:",
             ":, i",
@@ -15938,6 +15940,9 @@ mod size_soundness_tests {
             ("..., [0, 1, 2]", vec!["3", "3"]),
             ("None, [0, 1]", vec!["1", "2", "4"]),
             ("[-1]", vec!["1", "4"]),
+            ("x > 0", vec!["?"]),
+            ("x[:, 0] > 0", vec!["?", "4"]),
+            (":, x[0] > 0", vec!["3", "?"]),
         ] {
             assert_eq!(run(&format!("    y = x[{index}]\n")), Some(shape(&want)), "{index}");
         }
@@ -16459,7 +16464,6 @@ mod symbolic_slice_tests {
             "jnp.zeros((*x.shape, 3))",
             "jnp.zeros((2, 3)[0:1])",
             "jnp.zeros(shape=(2, 3) + (k,) * 2)",
-            "jnp.zeros(())",
             "x.reshape(x.shape[::-1])",
             "x.reshape(get(1))",
             "jnp.broadcast_to(x, (2,) * 2)",
@@ -16771,9 +16775,9 @@ def run(params, x: Float[Array, "b t 8"]):
             ("", "np.arange(14.0)", Some(vec!["14"]), 0),
             ("", "np.arange(0, 0.3, 0.1)", Some(vec!["3"]), 0),
             ("", "np.arange(3, 3)", Some(vec!["0"]), 0),
-            ("n: int", "np.arange(0.5, n)", None, 0),
+            ("n: int", "np.arange(0.5, n)", Some(vec!["?"]), 0),
             ("n: int", "np.arange(0, n, 2)", Some(vec!["ceil(n/2)"]), 0),
-            ("n: int", "np.arange(1, n, 2)", None, 0),
+            ("n: int", "np.arange(1, n, 2)", Some(vec!["?"]), 0),
             ("n: int", "np.arange(1, n)", Some(vec!["n-1"]), 0),
             (x, "np.cumsum(x)", Some(vec!["n*d"]), 0),
             (x, "x.cumsum()", Some(vec!["n*d"]), 0),
@@ -16781,7 +16785,7 @@ def run(params, x: Float[Array, "b t 8"]):
             (x, "np.sort(x, axis=None)", Some(vec!["n*d"]), 0),
             (x, "np.sort(x)", Some(vec!["n", "d"]), 0),
             (x, "np.fft.fft(x)", Some(vec!["n", "d"]), 0),
-            (x, "np.fft.fft(x, n=16)", None, 0),
+            (x, "np.fft.fft(x, n=16)", Some(vec!["n", "16"]), 0),
             (x, "np.fft.fft2(x, s=(8, 8))", None, 0),
             ("", "np.broadcast_to(np.zeros((3, 4)), (4,))", None, 1),
             ("", "np.broadcast_to(np.zeros((1, 4)), (5, 4))", Some(vec!["5", "4"]), 0),
@@ -16853,7 +16857,7 @@ def run(params, x: Float[Array, "b t 8"]):
         for (params, value, want) in [
             ("", "np.arange(5, step=None)", Some(vec!["5"])),
             ("", "np.arange(5, None)", Some(vec!["5"])),
-            ("n: int", "np.arange(n, 0)", none.clone()),
+            ("n: int", "np.arange(n, 0)", Some(vec!["?"])),
             ("n: int", "np.arange(-1, n)", Some(vec!["n+1"])),
             ("*args", "np.arange(*args)", none.clone()),
             ("x: Float[Array, \"3 4\"], ax", "jnp.cumsum(x, ax)", none.clone()),
@@ -17312,8 +17316,8 @@ def run():
             ("v", Some(batch)),
             ("a", Some(&["latent_dim"])),
             ("b", Some(&["3"])),
-            // The base has no return annotation there.
-            ("c", None),
+            // The base has no return annotation there: the calls of `probe` give it.
+            ("c", Some(&["256"])),
             ("d", Some(&["256", "n"])),
             ("e", Some(&["1", "n", "latent_dim"])),
             ("t", Some(&["3"])),
@@ -17323,11 +17327,12 @@ def run():
             ("g", Some(&["latent_dim"])),
             ("w", Some(batch)),
             // An override that differs, one with no annotation, a base with none,
-            // and a method that another value replaces.
-            ("r1", None),
-            ("r2", None),
-            ("r3", None),
-            ("r4", None),
+            // and a method that another value replaces: only the call of
+            // `refused` tells which class runs.
+            ("r1", Some(&["k", "1"])),
+            ("r2", Some(&["k", "1"])),
+            ("r3", Some(&["k"])),
+            ("r4", Some(&["k"])),
             // The body binds the name again.
             ("r5", None),
             ("r6", None),
@@ -17630,7 +17635,7 @@ def hidden(x: Float[Array, "n b"]):
             ("turned", Some(&["b", "n"])),
             ("same", Some(&["n", "b"])),
             ("ones", Some(&["6", "2"])),
-            ("shape_of", None),
+            ("shape_of", Some(&["3", "4"])),
             ("own", Some(&["n", "?"])),
             ("field", Some(&["n", "?"])),
             ("g1", None),
@@ -17672,7 +17677,7 @@ def hidden(x: Float[Array, "n b"]):
             ("", "jax.random.randint(key, (3,), 0, 10)", Some(vec!["3"])),
             ("", "jax.random.truncated_normal(key, -2.0, 2.0, (5, 6))", Some(vec!["5", "6"])),
             (x, "jax.random.normal(key, x.shape)", Some(vec!["n", "d"])),
-            (x, "jax.random.bernoulli(key, x)", none.clone()),
+            (x, "jax.random.bernoulli(key, x)", Some(vec!["n", "d"])),
             (x, "jax.random.uniform(key, shape=(x.shape[0], 2))", Some(vec!["n", "2"])),
             ("", "np.random.randn(3, 4)", Some(vec!["3", "4"])),
             ("", "np.random.randn()", Some(vec![])),
@@ -17682,7 +17687,7 @@ def hidden(x: Float[Array, "n b"]):
             ("", "np.random.normal(0.0, 1.0)", Some(vec![])),
             ("", "np.random.randint(0, 10, 3)", Some(vec!["3"])),
             ("n: int", "np.random.random(n)", Some(vec!["n"])),
-            (x, "np.random.normal(x, 1.0)", none.clone()),
+            (x, "np.random.normal(x, 1.0)", Some(vec!["n", "d"])),
             ("*shape", "np.random.standard_normal(shape)", none.clone()),
             (x, "np.zeros(x.shape)", Some(vec!["n", "d"])),
         ] {
@@ -18103,17 +18108,18 @@ def pads(img: Float[np.ndarray, "h w"], k: Float[np.ndarray, "a b"]):
             ("t_mean", Some(vec!["c"])),
             ("j_pair", Some(vec![])),
             ("t_empty", None),
-            ("m_def", None),
+            // The two calls reduce different axes.
+            ("m_def", Some(vec!["?", "?"])),
             ("p_def", Some(vec!["b", "8//patch", "patch", "8//patch", "patch", "c"])),
             ("lse_default", Some(vec!["n"])),
-            ("lse_given", None),
+            ("lse_given", Some(vec!["k"])),
             ("patches", Some(vec!["b", "4", "2", "4", "2", "c"])),
             ("dx", Some(vec![])),
             ("nz", Some(vec![])),
             ("nu", Some(vec![])),
             ("half", Some(vec!["ceil(n/2)"])),
             ("third", Some(vec!["ceil(n/3)"])),
-            ("shifted", None),
+            ("shifted", Some(vec!["?"])),
             ("padded", Some(vec!["h+a//2+a//2", "w+b//2+b//2"])),
             ("mixed", Some(vec!["h+3", "w+b"])),
         ] {
@@ -18700,9 +18706,9 @@ def scans(x0: Float[Array, "4"]):
             ("qg", Some(&["n", "3"])),
             ("sv", Some(&[])),
             ("sg", Some(&["k"])),
-            ("av", None),
+            ("av", Some(&[])),
             ("aux", None),
-            ("ag", None),
+            ("ag", Some(&["n", "3"])),
             ("whole", None),
             ("k1", Some(&["b", "d"])),
             ("k2", None),
@@ -19175,7 +19181,7 @@ def functions(x: Float[Tensor, "b 7"], a: Float[Tensor, "n 3"], c: Float[Tensor,
             ("rp1", Some(&["b"])),
             ("rp2", Some(&["9"])),
             ("sel", Some(&["b", "7"])),
-            ("masked", None),
+            ("masked", Some(&["?"])),
             ("mn1", Some(&["b", "2"])),
             ("mn2", Some(&["3"])),
             ("mn3", Some(&["b", "9"])),
@@ -19229,6 +19235,984 @@ def convert(x: Float[Tensor, "n 3"]):
             let hinted = analysis.assignment_shapes.iter().any(|hint| hint.name == *name);
             assert!(want.is_some() || !hinted, "{name} has a hint");
         }
+    }
+
+    #[test]
+    fn a_linear_of_size_scalar_has_no_axis() {
+        shapes_are(
+            r#"import equinox as eqx
+import jax
+import jax.numpy as jnp
+
+key = jax.random.PRNGKey(0)
+x = jnp.zeros((16, 5))
+t = jnp.zeros((16,))
+to_scalar = eqx.nn.Linear(5, "scalar", key=key)
+from_scalar = eqx.nn.Linear("scalar", 7, key=key)
+mlp = eqx.nn.MLP(in_size=5, out_size="scalar", width_size=8, depth=1, key=key)
+both = eqx.nn.MLP("scalar", 'scalar', 8, 1, key=key)
+one = to_scalar(x[0])
+many = jax.vmap(to_scalar)(x)
+stacked = jnp.stack([many, t])
+wide = from_scalar(t[0])
+wides = jax.vmap(from_scalar)(t)
+m1 = mlp(x[0])
+back = jax.vmap(mlp)(x).reshape(4, 4)
+b1 = both(t[0])
+bs = jax.vmap(both)(t)
+"#,
+            &[
+                ("one", Some(&[])),
+                ("many", Some(&["16"])),
+                ("stacked", Some(&["2", "16"])),
+                ("wide", Some(&["7"])),
+                ("wides", Some(&["16", "7"])),
+                ("m1", Some(&[])),
+                ("back", Some(&["4", "4"])),
+                ("b1", Some(&[])),
+                ("bs", Some(&["16"])),
+            ],
+        );
+        let wrong = "import equinox as eqx\nimport jax\nimport jax.numpy as jnp\n\nlayer = eqx.nn.Linear(\"scalar\", 7, key=jax.random.PRNGKey(0))\ny = layer(jnp.zeros((5,)))\n";
+        assert_eq!(probe(wrong, "y").1, 1);
+    }
+
+    const CALLED_TWICE: &str = r#"import jax.numpy as jnp
+
+
+def same_rank(v):
+    w = v * 2
+    n = v.shape[0]
+    u = v.reshape(n, -1)
+    return u.reshape(n, 3)
+
+
+def other_rank(p):
+    q = p * 2
+    return q
+
+
+def by_default(r, k=3):
+    s = r.reshape(k, -1)
+    t = r + 1
+    return s
+
+
+a = same_rank(jnp.zeros((4, 3)))
+b = same_rank(jnp.zeros((8, 3)))
+c = other_rank(jnp.zeros((4, 3)))
+d = other_rank(jnp.zeros((7,)))
+e = by_default(jnp.zeros((6, 2)))
+f = by_default(jnp.zeros((4, 2)), 2)
+"#;
+
+    /// The hints of a body hold for every known call, and each call keeps its
+    /// own return shape.
+    #[test]
+    fn body_hints_hold_for_every_call() {
+        shapes_are(
+            CALLED_TWICE,
+            &[
+                ("w", Some(&["?", "3"])),
+                ("u", Some(&["?", "3"])),
+                ("q", None),
+                ("s", Some(&["?", "?"])),
+                ("t", Some(&["?", "2"])),
+                ("a", Some(&["4", "3"])),
+                ("b", Some(&["8", "3"])),
+                ("c", Some(&["4", "3"])),
+                ("d", Some(&["7"])),
+                ("e", Some(&["3", "4"])),
+                ("f", Some(&["2", "4"])),
+            ],
+        );
+        let once = CALLED_TWICE.replace("d = other_rank(jnp.zeros((7,)))\n", "");
+        assert_eq!(probe(&once, "q"), (Some(shape(&["4", "3"])), 0));
+    }
+
+    /// The hints of a body that reads a default hold for every call too.
+    #[test]
+    fn body_hints_with_a_default() {
+        let source = "import numpy as np\n\n\ndef scale(x, k=3):\n    a = x * 2\n    b = np.zeros((k, x.shape[0]))\n    c = a[:k]\n    i = np.arange(k) + 1\n    d = x[i]\n    e = x[x[:, 0] > i[0]]\n    return c\n\n\np = scale(np.ones((4, 5)))\nq = scale(np.ones((6, 5)))\n";
+        shapes_are(source, &[("a", Some(&["?", "5"])), ("b", Some(&["k", "x.shape[0]"])), ("c", Some(&["3", "5"])), ("d", Some(&["3", "5"])), ("e", Some(&["?", "5"]))]);
+        let explicit = source.replace("(6, 5))", "(6, 5)), 2");
+        shapes_are(&explicit, &[("a", Some(&["?", "5"])), ("p", Some(&["3", "5"])), ("q", Some(&["2", "5"]))]);
+    }
+
+    #[test]
+    fn a_body_error_of_a_later_call_stays() {
+        let source = "import jax.numpy as jnp\n\ndef f(v):\n    w = v @ jnp.zeros((3, 5))\n    return w\n\ndef first():\n    a = f(jnp.zeros((4, 3)))\n    return a\n\nb = f(jnp.zeros((4, 7)))\n";
+        assert_eq!(probe(source, "a"), (Some(shape(&["4", "5"])), 1));
+        assert_eq!(probe(&source.replace("(4, 7)", "(6, 3)"), "b"), (Some(shape(&["6", "5"])), 0));
+    }
+
+    /// A module that a caller makes can have another size than the default of
+    /// the field.
+    #[test]
+    fn modules_as_arguments() {
+        let source = r#"import equinox as eqx
+import jax
+import jax.numpy as jnp
+
+
+class Net(eqx.Module):
+    lin: eqx.nn.Linear
+    hidden: int = 32
+
+    def __init__(self, hidden=32):
+        self.hidden = hidden
+        self.lin = eqx.nn.Linear(5, hidden, key=jax.random.PRNGKey(0))
+
+    def __call__(self, x):
+        return self.lin(x)
+
+
+class Two(eqx.Module):
+    lin: eqx.nn.Linear
+
+    def __init__(self, n):
+        self.lin = eqx.nn.Linear(5, n, key=jax.random.PRNGKey(0))
+
+    def __call__(self, x):
+        h = self.lin(x)
+        return h, h.sum()
+
+
+def loss(model, v):
+    out = jax.vmap(model)(v)
+    return out
+
+
+def outer(model, v):
+    inner = loss(model, v)
+    return inner
+
+
+def two(model, v):
+    left, right = jax.vmap(model)(v)
+    return left
+
+
+def typed(m: Net, v):
+    made = m(v)
+    return made
+
+
+def rebound(m, v):
+    m = Net(3)
+    fixed = m(v)
+    return fixed
+
+
+p = loss(Net(7), jnp.zeros((4, 5)))
+q = loss(Net(9), jnp.zeros((4, 5)))
+r = outer(Net(7), jnp.zeros((4, 5)))
+s = two(Two(6), jnp.zeros((4, 5)))
+t = typed(Net(7), jnp.zeros((5,)))
+u = rebound(Net(7), jnp.zeros((5,)))
+"#;
+        shapes_are(
+            source,
+            &[
+                ("p", Some(&["4", "7"])),
+                ("q", Some(&["4", "9"])),
+                ("r", Some(&["4", "7"])),
+                ("s", Some(&["4", "6"])),
+                ("t", Some(&["7"])),
+                ("out", Some(&["4", "?"])),
+                ("left", Some(&["4", "6"])),
+                ("right", Some(&["4"])),
+            ],
+        );
+        for name in ["u", "fixed"] {
+            assert!(!matches!(probe(source, name).0, Some(found) if found != shape(&["3"])), "{name}");
+        }
+        let uncalled = source.replace("t = typed(Net(7), jnp.zeros((5,)))\n", "");
+        assert!(probe(&uncalled, "made").0 != Some(shape(&["32"])));
+    }
+
+    #[test]
+    fn fields_of_nested_objects() {
+        shapes_are(
+            r#"from dataclasses import dataclass
+from typing import NamedTuple
+
+import jax
+import jax.numpy as jnp
+from jaxtyping import Array, Float
+
+
+class Batch(NamedTuple):
+    images: Float[Array, "n h w"]
+    raw: jax.Array
+
+
+@dataclass
+class Outer:
+    batch: Batch
+    extra: jax.Array
+
+
+@dataclass
+class Changed:
+    x: jax.Array
+
+    def grow(self):
+        self.x = jnp.zeros((9, 9))
+
+
+def use(batch, outer):
+    y = batch.raw * 2
+    z = outer.batch.raw * 3
+    q = jnp.zeros((batch.images.shape[0], 2))
+    return y
+
+
+small = Batch(jnp.zeros((8, 28, 28)), jnp.zeros((8, 5)))
+nested = Outer(small, jnp.ones(3))
+other = Outer(Batch(jnp.zeros((4, 28, 28)), jnp.zeros((4, 5))), jnp.ones(3))
+a1 = small.raw * 2
+a2 = nested.batch.images * 2
+a3 = nested.batch.raw * 2
+a4 = other.batch.raw * 2
+a5 = nested.extra + 1
+changed = Changed(jnp.zeros((2, 2)))
+changed.grow()
+a6 = changed.x * 2
+c1 = use(small, nested)
+c2 = use(Batch(jnp.zeros((2, 28, 28)), jnp.zeros((2, 5))), nested)
+"#,
+            &[
+                ("a1", Some(&["8", "5"])),
+                ("a2", Some(&["8", "28", "28"])),
+                ("a3", Some(&["8", "5"])),
+                ("a4", Some(&["4", "5"])),
+                ("a5", Some(&["3"])),
+                ("a6", None),
+                ("y", Some(&["?", "5"])),
+                ("z", Some(&["8", "5"])),
+                ("c1", Some(&["8", "5"])),
+                ("c2", Some(&["2", "5"])),
+            ],
+        );
+    }
+
+    /// A number as default says nothing about a call that passes an array.
+    #[test]
+    fn numbers_as_arguments() {
+        let source = r#"import jax.numpy as jnp
+
+
+def scaled(v, s=2.0):
+    w = v * s
+    return w
+
+
+def total(v, axis=-1, keep=True):
+    return jnp.sum(v, axis=axis, keepdims=keep)
+
+
+def through(v, axis):
+    return total(v, axis)
+
+
+v = jnp.zeros((4, 5))
+a = scaled(v)
+b = scaled(v, 3)
+c = scaled(v, jnp.ones((6, 1, 1)))
+d = total(v)
+e = total(v, 0)
+f = total(v, axis=0, keep=False)
+g = through(v, 1)
+"#;
+        shapes_are(
+            source,
+            &[
+                ("a", Some(&["4", "5"])),
+                ("b", Some(&["4", "5"])),
+                ("c", Some(&["6", "4", "5"])),
+                ("w", None),
+                ("d", Some(&["4", "1"])),
+                ("e", Some(&["1", "5"])),
+                ("f", Some(&["5"])),
+                ("g", Some(&["4", "1"])),
+            ],
+        );
+    }
+
+    #[test]
+    fn scans_over_tuples() {
+        shapes_are(
+            r#"import jax.numpy as jnp
+from jax import lax
+
+STEPS = 7
+
+
+def run(h0, c0, xs, ms):
+    def step(carry, x):
+        h, c = carry
+        row, m = x
+        nh = jnp.tanh(row @ jnp.ones((3, 5)) + h)
+        nc = c + nh.sum() * m
+        return (nh, nc), nh
+
+    last, hs = lax.scan(step, (h0, c0), (xs, ms))
+    fh, fc = last
+    return hs, fh, fc
+
+
+def fixed(a, b):
+    def body(carry, _):
+        p, q = carry
+        return (p * 2, q + 1), q
+
+    out, ys = lax.scan(body, (a, b), None, length=STEPS)
+    return ys, out[0]
+
+
+r1, r2, r3 = run(jnp.zeros(5), jnp.zeros((2, 2)), jnp.zeros((10, 3)), jnp.zeros((10, 2, 2)))
+f1, f2 = fixed(jnp.zeros((4, 3)), jnp.zeros(6))
+"#,
+            &[
+                ("r1", Some(&["10", "5"])),
+                ("r2", Some(&["5"])),
+                ("r3", Some(&["2", "2"])),
+                ("f1", Some(&["7", "6"])),
+                ("f2", Some(&["4", "3"])),
+                ("row", Some(&["3"])),
+                ("m", Some(&["2", "2"])),
+            ],
+        );
+    }
+
+    #[test]
+    fn gradients_with_aux_and_jit() {
+        shapes_are(
+            r#"import equinox as eqx
+import jax
+import jax.numpy as jnp
+
+
+def f(w, x):
+    p = x @ w
+    return jnp.mean(p**2), p
+
+
+def g(w, x):
+    return jnp.mean((x @ w) ** 2)
+
+
+def h(w, x):
+    return jnp.mean(x @ w), (x * 2, w * 3)
+
+
+w = jnp.zeros((3, 5))
+x = jnp.zeros((4, 3))
+(l1, aux1), g1 = jax.value_and_grad(f, has_aux=True)(w, x)
+g2, aux2 = jax.grad(f, has_aux=True)(w, x)
+pair, g3 = jax.value_and_grad(f, has_aux=True)(w, x)
+l4, g4 = eqx.filter_jit(eqx.filter_value_and_grad(g))(w, x)
+l5, g5 = jax.jit(jax.value_and_grad(g, argnums=1))(w, x)
+(l6, aux6), g6 = jax.value_and_grad(h, has_aux=True)(w, x)
+(l7, aux7), g7 = jax.value_and_grad(f, (0, 1), has_aux=True)(w, x)
+"#,
+            &[
+                ("l1", Some(&[])),
+                ("aux1", Some(&["4", "5"])),
+                ("g1", Some(&["3", "5"])),
+                ("g2", Some(&["3", "5"])),
+                ("aux2", Some(&["4", "5"])),
+                ("pair", None),
+                ("g3", Some(&["3", "5"])),
+                ("l4", Some(&[])),
+                ("g4", Some(&["3", "5"])),
+                ("l5", Some(&[])),
+                ("g5", Some(&["4", "3"])),
+                ("aux6", None),
+                ("g6", Some(&["3", "5"])),
+                ("g7", None),
+            ],
+        );
+    }
+
+    #[test]
+    fn torch_blocks_and_calls_of_self() {
+        shapes_are(
+            r#"import torch
+import torch.nn as nn
+
+
+class Block(nn.Module):
+    def __init__(self, dim: int, heads: int):
+        super().__init__()
+        self.heads = heads
+        self.qkv = nn.Linear(dim, 3 * dim)
+
+    def forward(self, x):
+        B, T, C = x.shape
+        q, k, v = self.qkv(x).chunk(3, dim=-1)
+        q = q.view(B, T, self.heads, C // self.heads).transpose(1, 2)
+        return x + v
+
+
+class Net(nn.Module):
+    def __init__(self, vocab=65, dim=48):
+        super().__init__()
+        self.wte = nn.Embedding(vocab, dim)
+        self.blocks = nn.ModuleList([Block(dim, 4) for _ in range(2)])
+        self.head = nn.Linear(dim, vocab)
+
+    def forward(self, idx, targets=None):
+        x = self.wte(idx)
+        for block in self.blocks:
+            x = block(x)
+        logits = self.head(x)
+        if targets is None:
+            return logits, None
+        return logits, logits.sum()
+
+    def last(self, idx):
+        out, _ = self(idx)
+        return out[:, -1, :]
+
+
+net = Net()
+ids = torch.zeros((4, 16), dtype=torch.long)
+o = Block(48, 4)(torch.zeros(2, 7, 48))
+l1, loss1 = net(ids)
+l2, loss2 = net(ids, ids)
+z = net.last(ids)
+"#,
+            &[
+                ("o", Some(&["2", "7", "48"])),
+                ("l1", Some(&["4", "16", "65"])),
+                ("l2", Some(&["4", "16", "65"])),
+                ("loss1", None),
+                ("z", Some(&["4", "65"])),
+            ],
+        );
+    }
+
+    /// Each `return` reads its value at its place, and all of them must agree.
+    #[test]
+    fn returns_that_differ() {
+        let source = "import jax.numpy as jnp\n\ndef f(x, c):\n    if c:\n        return x\n    x = x * 2\n    return x\n\na = f(jnp.zeros((4, 3)), True)\n";
+        assert_eq!(probe(source, "a"), (Some(shape(&["4", "3"])), 0));
+        for body in ["x = x.sum(0)", "x = x.T", "x = x[None]", "x = load(x)", "y = load(x)\n    return y"] {
+            let source = source.replace("x = x * 2", body).replace("def f(", "def load(x):\n    return eval(\"x\")\n\ndef f(");
+            assert_eq!(probe(&source, "a"), (None, 0), "{body}");
+        }
+        let source = r#"import jax.numpy as jnp
+
+
+def masked(x, training: bool):
+    if not training:
+        return x
+    mask = jnp.ones(x.shape)
+    return x * mask
+
+
+def reduced(x):
+    for i in range(3):
+        if x.ndim == 1:
+            return x
+        x = x.sum(axis=0)
+    return jnp.zeros((3, 4))
+
+
+def searched(x, n):
+    for i in range(n):
+        if i == 3:
+            return x * 2
+    return x
+
+
+def by_rank(x):
+    if x.ndim == 1:
+        return x @ jnp.ones((4, 2))
+    return x.sum(axis=0) @ jnp.ones((4, 2))
+
+
+def pairs(x, c):
+    if c:
+        return x, None
+    y = x * 2
+    return y, y.sum()
+
+
+def tried(x):
+    try:
+        return x + 1
+    except ValueError:
+        x = x.sum(axis=0)
+        return x
+
+
+def three(x, m):
+    if m == "a":
+        return x[0]
+    elif m == "b":
+        x = x[1:]
+        return x[0] * 2
+    else:
+        z = x.sum(axis=0)
+    return z
+
+
+x = jnp.ones((3, 4))
+e1 = masked(x, True)
+e2 = reduced(x)
+e3 = searched(x, 2)
+e4 = by_rank(x)
+e5, e6 = pairs(x, True)
+e7, e8 = pairs(x, False)
+e9 = tried(x)
+e10 = three(x, "a")
+e11 = three(x, "c")
+"#;
+        let same: &[&str] = &["3", "4"];
+        shapes_are(
+            source,
+            &[
+                ("e1", Some(same)),
+                ("e2", None),
+                ("e3", Some(same)),
+                ("e4", None),
+                ("e5", Some(same)),
+                ("e6", None),
+                ("e7", Some(same)),
+                ("e8", None),
+                ("e9", None),
+                ("e10", Some(&["4"])),
+                ("e11", Some(&["4"])),
+            ],
+        );
+    }
+
+    const TREES: &str = r#"from typing import NamedTuple
+
+import jax
+import jax.numpy as jnp
+
+
+class St(NamedTuple):
+    pos: jax.Array
+    vel: jax.Array
+
+
+class Outer(NamedTuple):
+    st: St
+    w: jax.Array
+
+
+def init_layer(key, n, m):
+    return {"w": jax.random.normal(key, (n, m)), "b": jnp.zeros(m)}
+
+
+def init(key):
+    return {"enc": init_layer(key, 5, 7), "dec": init_layer(key, 7, 3), "n": 3}
+
+
+def dense(layer, x):
+    return x @ layer["w"] + layer["b"]
+
+
+def forward(params, x):
+    h = dense(params["enc"], x)
+    return dense(params["dec"], h)
+
+
+def loss(params, x):
+    return forward(params, x).sum()
+
+
+def step(params, x):
+    value, grads = jax.value_and_grad(loss)(params, x)
+    gw = grads["enc"]["w"]
+    params = jax.tree.map(lambda p, g: p - 0.1 * g, params, grads)
+    return params, value
+
+
+def move(s, a):
+    v = s.vel + a
+    p = s.pos + v
+    return St(p, v), p
+
+
+def env(state, a):
+    vel = state.vel + a
+    return vel.sum(), St(state.pos + vel, vel)
+
+
+def pick(pair):
+    first, second = pair
+    return first + second.pos * 3
+
+
+def either(c):
+    if c:
+        return {"w": jnp.zeros(3)}
+    return {"w": jnp.zeros((4, 3))}
+
+
+key = jax.random.PRNGKey(0)
+x = jnp.ones((4, 5))
+o1 = dense(init_layer(key, 5, 7), x)
+full = {"enc": init_layer(key, 5, 7), "dec": init_layer(key, 7, 3)}
+for i in range(3):
+    full, val = step(full, x)
+o2 = forward(full, x)
+e1 = full["enc"]["b"] + 1
+n0 = init(key)["n"]
+s0 = St(jnp.zeros(2), jnp.zeros(2))
+last, ps = jax.lax.scan(move, s0, jnp.ones((9, 2)))
+fp = last.pos * 2
+many = St(jnp.zeros((6, 2)), jnp.zeros((6, 2)))
+m1 = jax.vmap(lambda s: s.pos * 2)(many)
+r1, new = jax.vmap(env)(many, jnp.ones((6, 2)))
+m2 = new.pos * 2
+m3 = pick((jnp.ones(2), s0))
+n1 = Outer(s0, jnp.zeros(4)).st.pos + 1
+u1 = either(False)["w"]
+half = jax.tree.map(lambda a: a[:3], many)
+h1 = half.vel * 2
+"#;
+
+    /// Each expected shape of the containers is the shape in the real library.
+    #[test]
+    fn arrays_in_dicts_and_named_tuples() {
+        shapes_are(
+            TREES,
+            &[
+                ("o1", Some(&["4", "7"])),
+                ("gw", Some(&["5", "7"])),
+                ("val", Some(&[])),
+                ("o2", Some(&["4", "3"])),
+                ("e1", Some(&["7"])),
+                ("n0", None),
+                ("ps", Some(&["9", "2"])),
+                ("fp", Some(&["2"])),
+                ("r1", Some(&["6"])),
+                ("m2", Some(&["6", "2"])),
+                ("m3", Some(&["2"])),
+                ("n1", Some(&["2"])),
+                ("u1", None),
+                ("h1", Some(&["3", "2"])),
+            ],
+        );
+    }
+
+    /// The dict may hold another array where `out` reads it.
+    #[test]
+    fn a_dict_that_a_statement_can_change_has_no_shapes() {
+        let run = |lines: &str| {
+            let body = "def fill(d):\n    LINES\n    return d\n\np = {\"w\": jnp.zeros((2, 3)), \"b\": jnp.zeros(3)}\n";
+            let (inside, after) = lines.split_once("@@").unwrap_or(("pass", lines));
+            let source = format!("import jax\nimport jax.numpy as jnp\n\n{}{after}\nout = p[\"w\"]\n", body.replace("LINES", inside));
+            probe(&source, "out")
+        };
+        assert_eq!(run("q = fill(p)"), (Some(shape(&["2", "3"])), 0));
+        for lines in [
+            "p[\"w\"] = jnp.zeros(3)",
+            "k = \"w\"\np[k] = jnp.zeros(3)",
+            "p[\"w\"] += jnp.zeros((4, 1, 1))",
+            "p.update(w=jnp.zeros(3))",
+            "p.update({\"w\": jnp.zeros(3)})",
+            "p |= {\"w\": jnp.zeros(3)}",
+            "q = p\nq[\"w\"] = jnp.zeros(3)",
+            "d[\"w\"] = jnp.zeros(3)@@fill(p)",
+            "p = {**p, \"w\": jnp.zeros(3)}",
+            "p = p | {\"w\": jnp.zeros(3)}",
+            "p = jax.tree.map(lambda a, b: a, {\"w\": 1, \"b\": 2}, p)",
+            "for i in range(2):\n    p = {\"w\": p[\"w\"][None]}",
+            "p = {\"w\": jnp.zeros(3), \"w\": jnp.zeros(4)}",
+        ] {
+            assert_eq!(run(lines), (None, 0), "{lines}");
+        }
+    }
+
+    /// The facts that an argument proves for an unannotated parameter: its
+    /// kind, its integers, and the modules in a tuple.
+    #[test]
+    fn what_an_argument_proves_for_a_parameter() {
+        let source = r#"import equinox as eqx
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+
+class Enc(eqx.Module):
+    net: eqx.nn.Linear
+
+    def __init__(self, key):
+        self.net = eqx.nn.Linear(9, 4, key=key)
+
+    def __call__(self, x):
+        return self.net(x)
+
+
+def pick(v, sel):
+    return v[sel]
+
+
+def pick_changed(v, sel):
+    sel = sel * 1
+    return v[sel]
+
+
+def nested(v, s):
+    return pick(v, s)
+
+
+def last_row(xs):
+    for row in xs:
+        y = row * 2
+    return y
+
+
+def draw(rng, n):
+    return rng.normal(size=(n, 3))
+
+
+def head(x, k):
+    c = x[:k]
+    return jnp.stack([c[0] * j for j in range(k)])
+
+
+def sample(size, key):
+    noise = jax.random.normal(key, size)
+    return noise + jnp.zeros(size)
+
+
+def total(x, axes):
+    return x.sum(axis=axes)
+
+
+def encode(models, x):
+    enc, other = models
+    return jax.vmap(enc)(x)
+
+
+x = jnp.ones((10, 3))
+mask = x[:, 0] > 0
+flag = True
+key = jax.random.PRNGKey(0)
+p1 = pick(x, mask)
+p2 = pick(x, jnp.arange(4))
+p3 = pick(x, 2)
+p4 = pick(x, flag)
+p5 = pick_changed(x, mask)
+p6 = nested(x, mask)
+p7 = nested(x, jnp.arange(6))
+p8 = jax.vmap(pick, in_axes=(None, 0))(x, jnp.arange(6))
+r1 = last_row(jnp.ones((40, 12)))
+r2 = last_row([jnp.ones(12), jnp.ones(5)])
+d1 = draw(np.random.default_rng(0), 7)
+h1 = head(x, 3)
+s1 = sample((8, 2), key)
+s2 = sample((x.shape[0], 3), key)
+size = (2, 9)
+s3 = sample(size, key)
+t1 = total(jnp.ones((4, 6, 7)), (0, 2))
+enc = Enc(key)
+e1 = encode((enc, enc), jnp.ones((3, 9)))
+e2 = encode((jnp.tanh, enc), jnp.ones((3, 9)))
+loss, grads = eqx.filter_value_and_grad(lambda m, v: encode(m, v).sum())((enc, enc), jnp.ones((3, 9)))
+"#;
+        shapes_are(
+            source,
+            &[
+                ("p1", Some(&["?", "3"])),
+                ("p2", Some(&["4", "3"])),
+                ("p3", Some(&["3"])),
+                ("p4", None),
+                ("p5", None),
+                ("p6", Some(&["?", "3"])),
+                ("p7", Some(&["6", "3"])),
+                ("p8", Some(&["6", "3"])),
+                ("r1", Some(&["12"])),
+                ("r2", None),
+                ("d1", Some(&["7", "3"])),
+                ("h1", Some(&["3", "3"])),
+                ("s1", Some(&["8", "2"])),
+                ("s2", Some(&["10", "3"])),
+                ("s3", Some(&["2", "9"])),
+                ("t1", Some(&["6"])),
+                ("e1", Some(&["3", "4"])),
+                ("e2", None),
+                ("loss", Some(&[])),
+            ],
+        );
+    }
+
+    /// `cfg.hidden` is an integer when the file makes the object and never
+    /// writes the field.
+    #[test]
+    fn sizes_of_a_config_object() {
+        let source = r#"from dataclasses import dataclass
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+
+
+@dataclass
+class Config:
+    data_dim: int = 2
+    hidden: int = 64
+
+
+class Net(eqx.Module):
+    inp: eqx.nn.Linear
+
+    def __init__(self, cfg: Config, key):
+        self.inp = eqx.nn.Linear(cfg.data_dim, cfg.hidden, key=key)
+
+    def __call__(self, x):
+        a = self.inp(x)
+        return a
+
+
+class Default(eqx.Module):
+    inp: eqx.nn.Linear
+
+    def __init__(self, key, cfg: Config = Config()):
+        self.inp = eqx.nn.Linear(cfg.data_dim, cfg.hidden, key=key)
+
+    def __call__(self, x):
+        return self.inp(x)
+
+
+key = jax.random.PRNGKey(0)
+cfg = Config()
+wide = Config(3, hidden=9)
+o1 = Net(cfg, key)(jnp.ones(2))
+o2 = Net(Config(hidden=8), key)(jnp.ones(2))
+o3 = Default(key)(jnp.ones(2))
+net = Net(wide, key)
+o4 = jax.vmap(net)(jnp.ones((5, 3)))
+z = jnp.ones((cfg.data_dim, wide.hidden))
+"#;
+        shapes_are(
+            source,
+            &[
+                ("a", Some(&["cfg.hidden"])),
+                ("o1", Some(&["64"])),
+                ("o2", Some(&["8"])),
+                ("o3", Some(&["64"])),
+                ("o4", Some(&["5", "9"])),
+                ("z", Some(&["2", "9"])),
+            ],
+        );
+        for write in ["wide.hidden = 7\n", "setattr(wide, \"hidden\", 7)\n", "object.__setattr__(wide, \"hidden\", 7)\n"] {
+            let written = source.replace("o1 = Net", &format!("{write}o1 = Net"));
+            assert_eq!(probe(&written, "o4"), (None, 0), "{write}");
+        }
+    }
+
+    /// `a if c else b` has a shape when both sides have it.
+    #[test]
+    fn a_conditional_with_one_shape() {
+        shapes_are(
+            r#"import jax.numpy as jnp
+
+x = jnp.ones((3, 4))
+c = x.sum() > 0
+a = x if c else x * 2
+b = x if c else x.T
+d = x if c else None
+e = (x if c else x * 2).sum(axis=0)
+g = x.T if c else (x @ x if x.shape[0] == 4 else x.T)
+for t in reversed(range(3)):
+    h = x * t if t > 1 else jnp.zeros_like(x)
+    i = jnp.array(t)
+for k in jnp.split(x, 2, axis=1):
+    m = k * 2
+for n in jnp.split(x, 3):
+    o = n * 2
+for q in jnp.split(x, [1]):
+    r = q * 2
+u = jnp.diagonal(jnp.ones((6, 6)), offset=-t - 2)
+"#,
+            &[
+                ("a", Some(&["3", "4"])),
+                ("b", None),
+                ("d", None),
+                ("e", Some(&["4"])),
+                ("g", None),
+                ("h", Some(&["3", "4"])),
+                ("i", Some(&[])),
+                ("m", Some(&["3", "2"])),
+                ("n", Some(&["1", "4"])),
+                ("o", Some(&["1", "4"])),
+                ("r", None),
+            ],
+        );
+    }
+
+    /// `d` in `(h d)` is the rest of the axis: einops wants it to divide.
+    #[test]
+    fn rearrange_splits_a_named_axis() {
+        let source = r#"import jax.numpy as jnp
+from einops import rearrange
+from jaxtyping import Array, Float
+
+
+def f(q: Float[Array, "s 32"], r: Float[Array, "s w"], h: int):
+    a = rearrange(q, "s (h d) -> h s d", h=4)
+    b = rearrange(r, "s (h d) -> h s d", h=4)
+    c = rearrange(q, "s (h d) -> h s d", h=h)
+    d = rearrange(r, "s (h k d) -> (s k) h d", h=h, k=2)
+    e = rearrange(b, "h s d -> s (h d)") + r
+    g = rearrange(r, "s (h d) -> h s d", d=q.shape[-1] // 16)
+    return a, b, c, d, e, g
+"#;
+        shapes_are(
+            source,
+            &[
+                ("a", Some(&["4", "s", "8"])),
+                ("b", Some(&["4", "s", "w//4"])),
+                ("c", Some(&["h", "s", "32//h"])),
+                ("d", Some(&["s*2", "h", "w//(h*2)"])),
+                ("e", Some(&["s", "w"])),
+            ],
+        );
+        assert_eq!(probe(&source.replace("h=4)", "h=5)"), "a").1, 1);
+    }
+
+    /// Only an array has rows of one shape.
+    #[test]
+    fn loops_over_the_rows_of_an_array() {
+        shapes_are(
+            r#"import jax.numpy as jnp
+from jaxtyping import Array, Float
+
+
+def rows(x: Float[Array, "n d"], y: Float[Array, "k d"]):
+    for v in x:
+        a = v * 2
+    for v in y:
+        x = v + 1
+        b = v * 2
+    return b
+
+
+def items(z):
+    for u in z:
+        c = u * 2
+    return c
+
+
+items([jnp.ones((7, 3)), jnp.ones(2)])
+m = jnp.ones((4, 6))
+for r in m:
+    q = r * 2
+for r in [m, m[0]]:
+    s = r * 2
+"#,
+            &[("a", Some(&["d"])), ("b", Some(&["d"])), ("c", None), ("q", Some(&["6"])), ("s", None)],
+        );
     }
 
     /// Each expected shape here is the shape that the real library gives
@@ -19777,6 +20761,325 @@ z1 = jnp.concatenate(
             ("z1", Some(vec!["1024", "latent_dim+1"])),
         ] {
             assert_eq!(found(name), want.map(|dims| shape(&dims)), "{name}");
+        }
+    }
+
+    const BATCH: &str = r#"from dataclasses import dataclass, replace
+from typing import ClassVar, NamedTuple, Optional
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+from jaxtyping import Array, Float
+
+
+class Batch(NamedTuple):
+    points: Float[Array, "n 2"]
+    images: Float[Array, "n h w"]
+
+
+def make_batch(n: int) -> Batch:
+    made = [Batch(points=jnp.zeros((n, 2)), images=jnp.zeros((n, 4, 5)))]
+    return made[0]
+
+
+"#;
+
+    /// Each expected shape here is the shape that the real library gives
+    /// (`oracle/check.py` runs these sources). A field of an object has the
+    /// dims of its annotation, as sizes of that one object.
+    #[test]
+    fn fields_of_an_object_with_a_known_class() {
+        let main = r#"def first(batch: Batch):
+    inner = batch.images[0]
+    return inner.sum()
+
+
+def centered(x: Float[Array, "k d"]) -> Float[Array, "k d"]:
+    return x - x.mean(axis=0)
+
+
+class State(eqx.Module):
+    weight: Float[Array, "3 d"]
+    steps: int
+
+
+class Deep(State):
+    extra: Float[Array, "d*2"]
+
+
+@dataclass
+class Plain:
+    rows: Float[Array, "m 3"]
+
+    def scaled(self):
+        return self.rows * 2
+
+
+if __name__ == "__main__" or True:
+    batch = make_batch(8)
+    one = batch.images[0]
+    act = batch.points[0]
+    moved = centered(batch.points)
+    total = first(batch)
+    left, right = batch
+    head = batch[0]
+    last = batch[-1]
+    mean = batch.images.mean(axis=0)
+
+deep = Deep(weight=jnp.zeros((3, 6)), steps=1, extra=jnp.zeros(12))
+heavy = deep.weight
+extra = deep.extra
+added = heavy + jnp.zeros((3, 6))
+given = jnp.zeros((7, 3))
+plain = Plain(given)
+rows = plain.rows
+swapped = Batch(images=jnp.zeros((2, 3, 4)), points=jnp.zeros((2, 2)))
+pics = swapped.images
+"#;
+        shapes_are(
+            &format!("{BATCH}{main}"),
+            &[
+                ("inner", Some(&["h", "w"])),
+                ("one", Some(&["h", "w"])),
+                ("act", Some(&["2"])),
+                ("moved", Some(&["n", "2"])),
+                ("left", Some(&["n", "2"])),
+                ("right", Some(&["n", "h", "w"])),
+                ("head", Some(&["n", "2"])),
+                ("last", Some(&["n", "h", "w"])),
+                ("mean", Some(&["h", "w"])),
+                ("heavy", Some(&["3", "6"])),
+                ("added", Some(&["3", "6"])),
+                ("rows", Some(&["7", "3"])),
+                ("pics", Some(&["2", "3", "4"])),
+            ],
+        );
+    }
+
+    /// Each of these sources runs in the real library, where `out` has a shape
+    /// that the annotation of the field does not give.
+    #[test]
+    fn a_field_that_is_not_the_annotated_value_has_no_shape() {
+        for body in [
+            // Another object under the same name.
+            "batch = make_batch(8)\nbatch = batch._replace(points=jnp.zeros((8, 3)))\nout = batch.points\n",
+            "batch = make_batch(8)\nbatch = eqx.tree_at(lambda b: b.points, batch, jnp.zeros(3))\nout = batch.points\n",
+            "batch = make_batch(8)\nbatch = jax.tree.map(lambda x: x[0], batch)\nout = batch.points\n",
+            "batch = make_batch(8)\nfor batch in [1, jax.tree.map(lambda x: x[0], batch)]:\n    pass\nout = batch.points\n",
+            // The function does not return what its annotation says.
+            "batch = jax.vmap(make_batch, in_axes=None, axis_size=3)(8)\nout = batch.points\n",
+            "many = jax.vmap(make_batch, in_axes=None, axis_size=3)\nbatch = many(8)\nout = batch.points\n",
+            "def doubled(f):\n    return lambda n: jax.tree.map(lambda x: x[None], f(n))\n\n@doubled\ndef build(n: int) -> Batch:\n    return make_batch(n)\n\nbatch = build(8)\nout = batch.points\n",
+            "def make_batch(n):\n    return jax.tree.map(lambda x: x[0], Batch(jnp.zeros((n, 2)), jnp.zeros((n, 4, 5))))\n\nbatch = make_batch(8)\nout = batch.points\n",
+            // A slice of the object.
+            "def body(carry, batch):\n    out = batch.points\n    return carry, out\n\njax.lax.scan(body, 0, make_batch(8))\n",
+            "rows = jax.vmap(lambda batch: batch.points)(make_batch(8))\nout = [batch.points for batch in [jax.tree.map(lambda x: x[0], make_batch(8))]][0]\n",
+            // Another class.
+            "class Batch:\n    points = jnp.zeros(3)\n\nbatch = Batch()\nout = batch.points\n",
+            "from types import SimpleNamespace as Batch\n\nbatch = Batch(points=jnp.zeros(3))\nout = batch.points\n",
+            "def local(Batch):\n    batch = Batch(points=jnp.zeros(3))\n    out = batch.points\n    return out\n\nfrom types import SimpleNamespace\nlocal(SimpleNamespace)\n",
+            // A star gives the argument.
+            "batch = Batch(*[x[0] for x in make_batch(8)])\nout = batch.points\n",
+            "batch = Batch(**{\"points\": jnp.zeros(3), \"images\": 1})\nout = batch.points\n",
+            // A write of the field.
+            "@dataclass\nclass Box:\n    points: Float[Array, \"n 2\"]\n\nbox = Box(jnp.zeros((8, 2)))\nbox.points = jnp.zeros(3)\nout = box.points\n",
+            "@dataclass\nclass Box:\n    points: Float[Array, \"n 2\"]\n\nbox = Box(jnp.zeros((8, 2)))\nsame = box\nsame.points, k = jnp.zeros(3), 1\nout = box.points\n",
+            "@dataclass\nclass Box:\n    points: Float[Array, \"n 2\"]\n\nbox = Box(jnp.zeros((8, 2)))\nsetattr(box, \"points\", jnp.zeros(3))\nout = box.points\n",
+            "@dataclass\nclass Box:\n    points: Float[Array, \"n 2\"]\n\nbox = Box(jnp.zeros((8, 2)))\nbox = replace(box, points=jnp.zeros(3))\nout = box.points\n",
+            // The class of the object binds the name in another way.
+            "class Base(eqx.Module):\n    points: Float[Array, \"n 2\"]\n\nclass Sub(Base):\n    points: int\n\nsub = Sub(3)\nout = sub.points\n",
+            "class Base:\n    points: Float[Array, \"n 2\"]\n\nclass Sub(Base):\n    @property\n    def points(self):\n        return jnp.zeros(3)\n\nsub = Sub()\nout = sub.points\n",
+            "class Base:\n    points: Float[Array, \"n 2\"]\n\nclass Sub(Base):\n    def __init__(self):\n        self.points = jnp.zeros(3)\n\nsub = Sub()\nout = sub.points\n",
+            "class Base(eqx.Module):\n    points: Float[Array, \"n 2\"]\n\nclass Sub(Base):\n    points: Float[Array, \"n 3\"]\n\ndef build() -> Base:\n    return Sub(jnp.zeros((8, 3)))\n\nsub = build()\nout = sub.points\n",
+            "class Base(eqx.Module):\n    points: ClassVar[Float[Array, \"n 2\"]] = jnp.zeros(3)\n\nbase = Base()\nout = base.points\n",
+            // The field can be `None`.
+            "class Maybe(eqx.Module):\n    points: Optional[Float[Array, \"n 2\"]] = None\n\nmaybe = Maybe()\nout = maybe.points\n",
+            "class Maybe(eqx.Module):\n    points: Float[Array, \"n 2\"] | None = None\n\nmaybe = Maybe()\nout = maybe.points\n",
+        ] {
+            assert_eq!(probe(&format!("{BATCH}{body}"), "out"), (None, 0), "{body}");
+        }
+        // The argument contradicts the annotation, and the field holds the argument.
+        for (batch, want) in [
+            ("points=jnp.zeros((4, 8, 2)), images=jnp.zeros(3)", &["4", "8", "2"][..]),
+            ("points=jnp.zeros((8, 3)), images=jnp.zeros(3)", &["8", "3"]),
+            ("jnp.zeros((4, 8, 2)), jnp.zeros(3)", &["4", "8", "2"]),
+        ] {
+            let source = format!("{BATCH}batch = Batch({batch})\nout = batch.points\n");
+            assert_eq!(probe(&source, "out"), (Some(shape(want)), 0), "{batch}");
+        }
+    }
+
+    /// Each expected shape here is the shape that the real library gives. The
+    /// size `n` of a field is no variable, constant, or dim of that name, and
+    /// no size `n` of another object.
+    #[test]
+    fn a_dim_of_a_field_is_a_size_of_one_object() {
+        let main = r#"n = 4
+h = 10
+
+
+def mixed(batch: Batch, x: Float[Array, "n 2"]):
+    pair = jnp.concatenate([batch.points, x])
+    return pair
+
+
+def points_of(batch: Batch):
+    return batch.points
+
+
+a = make_batch(8)
+b = make_batch(6)
+apart = a.images.reshape(n, -1)
+both = jnp.concatenate([a.points, b.points])
+gram = a.points @ b.points.T
+own = a.points @ a.points.T
+pad = jnp.concatenate([a.points, jnp.zeros((n, 2))])
+image = a.images[0]
+broad = a.images + jnp.zeros((8, 4, 5))
+through = jnp.concatenate([points_of(a), points_of(b)])
+mix = mixed(a, jnp.zeros((3, 2)))
+
+
+class Rows(eqx.Module):
+    rows: Float[Array, "... 2"]
+    named: Float[Array, "*lead 3"]
+
+
+def make_rows() -> Rows:
+    return Rows(jnp.zeros(2), jnp.zeros((6, 4, 3)))
+
+
+r = Rows(rows=jnp.ones((5, 4, 2)), named=jnp.zeros((5, 3)))
+s = make_rows()
+whole = r.rows
+tail = s.named[..., :2]
+"#;
+        let source = format!("{BATCH}{main}");
+        assert_eq!(analyze(&source).errors, []);
+        shapes_are(
+            &source,
+            &[
+                ("pair", Some(&["?", "2"])),
+                ("both", Some(&["?", "2"])),
+                ("gram", Some(&["?", "?"])),
+                ("own", Some(&["?", "?"])),
+                ("pad", Some(&["?", "2"])),
+                ("image", Some(&["?", "w"])),
+                ("through", Some(&["?", "2"])),
+                ("whole", Some(&["5", "4", "2"])),
+                ("tail", Some(&["...", "2"])),
+            ],
+        );
+    }
+
+    /// Each expected shape here is the shape that the real library gives
+    /// (`oracle/check.py` runs these sources).
+    #[test]
+    fn vmap_binds_an_ellipsis_and_integer_defaults() {
+        let source = r#"import equinox as eqx
+import jax
+import jax.numpy as jnp
+from jaxtyping import Array, Float
+
+IMG_SIZE = 16
+
+
+def step(pos: Float[Array, "... 2"], action: Float[Array, "... 2"]) -> Float[Array, "... 2"]:
+    return pos + action
+
+
+def same(x: Float[Array, "*lead 2"], z: Float[Array, "*lead 3"]) -> Float[Array, "*lead 5"]:
+    return jnp.concatenate([x, z], axis=-1)
+
+
+def render(pos: Float[Array, "2"], size: int = 16) -> Float[Array, "size size"]:
+    return jnp.zeros((size, size))
+
+
+def named(pos: Float[Array, "2"], size: int = IMG_SIZE) -> Float[Array, "size size"]:
+    return jnp.zeros((size, size))
+
+
+def loose(pos: Float[Array, "2"], size: int = IMG_SIZE):
+    return jnp.zeros((size, 3))
+
+
+p = jnp.zeros((8, 2))
+deep = jnp.zeros((8, 3, 5, 2))
+v1 = jax.vmap(step)(p, p)
+v2 = eqx.filter_vmap(step, in_axes=0)(p, p)
+v3 = jax.vmap(step, out_axes=1)(p, p)
+v4 = jax.vmap(step, out_axes=1)(deep, deep)
+v5 = jax.vmap(step, out_axes=-1)(deep, deep)
+v6 = jax.vmap(jax.vmap(step))(deep, deep)
+v7 = jax.vmap(step, in_axes=(0, None))(p, p[0])
+v8 = jax.vmap(same)(p, jnp.zeros((8, 3)))
+vstep = jax.vmap(step)
+v9 = vstep(p, p)
+d1 = step(p[0], p[0])
+d2 = step(deep, deep)
+u1 = step(p, p[:1])
+u2 = step(deep, p[0])
+u3 = jax.vmap(step)(deep, p)
+i1 = jax.vmap(render)(p)
+i2 = eqx.filter_vmap(render)(p)
+i3 = jax.vmap(named)(p)
+i4 = eqx.filter_vmap(named)(p)
+i5 = named(p[0])
+i6 = jax.vmap(loose)(p)
+i7 = jax.vmap(render, in_axes=(0, None))(p, 7)
+i8 = eqx.filter_vmap(render)(p, 7)
+
+
+def sized(q: Float[Array, "b 2"], k: int):
+    given = jax.vmap(render, in_axes=(0, None))(q, k)
+    kept = eqx.filter_vmap(render)(q, k)
+    return given, kept
+
+
+def scaled(pos: Float[Array, "2"], size: int = 16) -> Float[Array, "size"]:
+    return pos * size
+
+
+pairs = jax.vmap(scaled)(p, jnp.arange(8))
+"#;
+        assert_eq!(analyze(source).errors, []);
+        shapes_are(
+            source,
+            &[
+                ("v1", Some(&["8", "2"])),
+                ("v2", Some(&["8", "2"])),
+                ("v3", Some(&["2", "8"])),
+                ("v4", Some(&["3", "8", "5", "2"])),
+                ("v5", Some(&["3", "5", "2", "8"])),
+                ("v6", Some(&["8", "3", "5", "2"])),
+                ("v7", Some(&["8", "2"])),
+                ("v8", Some(&["8", "5"])),
+                ("v9", Some(&["8", "2"])),
+                ("d1", Some(&["2"])),
+                ("d2", Some(&["8", "3", "5", "2"])),
+                // The two `...` broadcast.
+                ("u1", None),
+                ("u2", None),
+                ("u3", None),
+                ("i1", Some(&["8", "16", "16"])),
+                ("i2", Some(&["8", "16", "16"])),
+                ("i3", Some(&["8", "16", "16"])),
+                ("i4", Some(&["8", "16", "16"])),
+                ("i5", Some(&["16", "16"])),
+                ("i6", Some(&["8", "16", "3"])),
+                ("i7", Some(&["8", "7", "7"])),
+                ("i8", Some(&["8", "7", "7"])),
+                ("given", Some(&["b", "k", "k"])),
+                ("kept", Some(&["b", "k", "k"])),
+                ("pairs", Some(&["8", "?"])),
+            ],
+        );
+        // A constant with two values, and a default that the body replaces.
+        for (old, new) in [("IMG_SIZE = 16", "IMG_SIZE = 16\nIMG_SIZE = 32"), ("    return jnp.zeros((size, size))", "    size = 9\n    return jnp.zeros((size, size))")] {
+            let changed = source.replace(old, new);
+            assert_eq!(probe(&changed, "i3"), (Some(shape(&["8", "?", "?"])), 0), "{new}");
         }
     }
 }

@@ -1063,8 +1063,10 @@ What works now
      annotations: broadcast and matmul align from the right and stop at a
      variadic dim. A layer error stays unless it is about the rank
      (`report_layer`), because a layer reads the input from its last axis. `aligned_axes` binds the dims of a call before and after
-     the variadic dim. A variadic parameter over no axis or over many axes gives
-     no return shape, and a named dim with no proven axis is `?`.
+     the variadic dim. A variadic parameter takes all axes of its place, none or
+     many (`joined_axes`), and the return annotation gives them back. Two
+     arguments with different axes there can broadcast, so `...` and `*#b` then
+     give no return shape. A named dim with no proven axis is `?`.
      `apply_known_concatenate` and `apply_known_stack` use `fixed_axis` and
      `stack_axis`: an axis that crosses the variadic dim gives no shape. Before
      that, `variadic_join_conflict` gives the errors that the dims prove: a rank
@@ -1335,6 +1337,7 @@ Rules added after `29bfb64` (round four):
 - The method form `a.where(c, b)` uses the `where` rule.
 - `self.<field>` resolves in the class of the method, then in its bases
   (`ShapeCtx::field_shape`). A class without the field gets no shape.
+  `<object>.<field>` of any other name: see "Fields of an object".
 - A specialized callee with named annotations keeps only `Mismatch` errors
   from the seeded pass: its names and the dims of the call do not compare.
 - `annotation_dimension_range` skips a name that a lambda or a comprehension
@@ -1449,8 +1452,9 @@ Input sources (2026-11-11, each shape checked by `oracle/check.py`):
   result is `[]` only when each parameter of the distribution is a number.
 - `zeros(x.shape)`, `ones(x.shape)`, `full(x.shape, v)` give the shape of `x`.
 - `torch.randn_like`, `rand_like`, `randint_like`, `from_numpy` keep the shape.
-- Not done: the keys (`jax.random.key`, `PRNGKey`, `split`), the methods of
-  `np.random.default_rng()`, `jax.random.choice`/`permutation`/`categorical`.
+- `choice`, `permutation`, `categorical`, and the methods of
+  `np.random.default_rng()` are in "Library rules". Not done: the keys
+  (`jax.random.key`, `PRNGKey`, `split`).
 - Effect on the real projects: shapes in noxton 419 to 611, equinox 87 to
   377, mujoco 585 to 905. One new diagnostic, and it is true: the warning at
   `noxton/functions/geometry.py:79`, where `q: Float[Array, "w x y z"]`
@@ -1493,7 +1497,12 @@ Module state (2026-11-11, each shape checked by `oracle/check.py`):
   `apply` give the shape of `x`. `get` has no rule.
 - `vmap` takes `in_axes=(0, None)` (`InAxes`): one entry for each positional
   argument, and `None` leaves the argument as it is. A tuple with another
-  count gives no shape, as jax refuses it.
+  count gives no shape, as jax refuses it. `filter_vmap` without `in_axes` maps
+  no number (`arrays_only`).
+- A mapped call gives an `int` parameter its default or the number that no level
+  maps (`apply_vmap_call_chain`, `int_arguments`). A mapped or a keyword argument
+  leaves it unknown. A default can be a constant that stands before the `def`:
+  `size: int = IMG_SIZE` (`default_integer`).
 
 JAX 0.12.1 (2026-11-22): the rules are in `bench/jax_compat/README.md`. New in
 the analyzer: the new `jax.lax` and `jax.scipy.special` functions, the `nan`
@@ -1548,8 +1557,7 @@ Truth-driven gaps (2026-11-22, each shape checked by `oracle/check.py`):
   unpack rule (`is_torch_pair_call`). A method form needs a torch receiver
   (`is_torch_value`): `m.max(1)[0]` of a numpy array is a row, so it stays
   unknown. `torch.max(x, y)[0]` stays unknown.
-- Open: `self(x)` that returns a tuple, and flax modules whose body has
-  inner gaps (`nn.Conv(..., padding="SAME")`).
+- Open: flax modules whose body has inner gaps (`nn.Conv(..., padding="SAME")`).
 - Argument values. A rule reads a value only when the file proves it; a
   value that is present and not proven gives no shape, never the default.
   `rot90` reads torch `dims=` and the method `x.rot90`; a `k` or axes that
@@ -1562,12 +1570,11 @@ Truth-driven gaps (2026-11-22, each shape checked by `oracle/check.py`):
   its own name in size arithmetic (`integer_parameter`: `h // patch`).
   Inside a specialization, a parameter that the call leaves out holds its
   integer default (`left_out_defaults`, `call_defaults`); a body that read
-  one is not written back (`default_read`), so the definition stays
-  unknown. Sizes `()`/`[]` are rank 0. `arange(0, n, k)` is
+  one only weakens the hints of the other calls (`BodyRun::reads_default`). Sizes `()`/`[]` are rank 0. `arange(0, n, k)` is
   `ceil(n/k)` (free). `np.pad` pairs may hold proven dims
   (`pad_widths_proven`), other names give nothing.
 - Open: `self.<attr>` with one int write as a split size or axis (the
-  design marks such a field free), and `f(x, 0)` with an int argument.
+  design marks such a field free).
   torch `sum`/`mean`/`amax` over `()` reduce all axes and `any`/`all` none,
   so the torch reduction rule gives nothing for `()` (package 8).
 - Declared sizes. `with_free_argument_dims` gives an alias of
@@ -1635,8 +1642,8 @@ Truth-driven gaps (2026-11-22, each shape checked by `oracle/check.py`):
   has the same shape (`LaxSelect`). `lax.scan(f, init, None, length=N)` with
   an integer literal N gives `[N] + y`; the body element is unknown.
   `jax.nn.tanh` keeps the shape.
-- Open: `jax.vmap(m)(x)` for a module passed as a parameter, and the gradient
-  of a pytree (a module, a dict of params).
+- Open: the gradient of a pytree (a module, a dict of params), and a module
+  name that `jax.tree.map` binds again.
 - Flax call sites and layers. A specialization writes no hints back when an
   argument without a shape is a parameter of the caller or of a scope around
   it (`seed_params_from_call` gives `blind`, `unshaped_parameter`): a later
@@ -1783,8 +1790,12 @@ Truth-driven gaps (2026-11-22, each shape checked by `oracle/check.py`):
     result. When a dim of the caller has the name of a parameter, the call
     writes no hints. `f(x.shape[1])` for the dim `b` does not pass an array `b`
     (`without_array_names`).
-  - Left: the hints of a body that two calls (also through `grad` or `vmap`)
-    run with different shapes are those of the first call.
+  - Body hints (`BodyRun`, `join_body_runs`). Each known call runs the body and
+    keeps its own return shape. At the end of the pass the hints of all runs are
+    joined: a dim that differs is `?`, another rank gives no hint. An error of
+    the body stays when one call proves it. In the memo the joined hints are
+    `body_hints` of the unit that holds the function; callers and callees share
+    names, so they run again as one group.
 
 - Open modules (2026-12-22, `Submodule::open`). A value typed with a class that has
   a subclass in the file can be any subclass. Only the annotations of the method
@@ -1803,6 +1814,88 @@ Truth-driven gaps (2026-11-22, each shape checked by `oracle/check.py`):
   - `vf = jax.vmap(encoder)` maps a module too (`vmapped_module`).
 - Open: `Encoder | None`, a string annotation, `tuple[Encoder, ...]`, and a
   subclass in another file, which the file does not show.
+
+- Fields of an object (2026-12-27, `object_field_shape`). `batch.images` has the
+  shape of the annotation when `name_module` knows the class of the name
+  `batch`: `Batch(...)`, a parameter `batch: Batch`, or a call of a function of
+  this file with `-> Batch` (`returned_module`; not a transformed, `async`, or
+  redefined one). `batch[0]` and `a, b = batch` work for a `NamedTuple`
+  (`named_tuple_items`).
+  - The dims are sizes of one object: `__free_n__held_by_0_batch` (`OWNER_MARK`,
+    the scope and the name of the object). They equal no variable, constant, or
+    dim `n`, and no `n` of another object. The mark goes at the end; two sizes of
+    one name in one shape are shown as `?` (`show_shape`). A size of an object of
+    a callee is `?` in the caller.
+    A size with the name of a variable in the scope is also shown as `?`
+    (`HIDDEN_NAME`), because the reader would take it for that variable.
+  - `constructor_value`: a shape that the call `Batch(images=x)` proves replaces
+    the annotation, and gives nothing when the two contradict. A star gives
+    nothing.
+  - No shape (`object_field`): a nearer class binds the name in another way
+    (property, `int`, `self.x = ...`), subclasses of an open class disagree, the
+    annotation has `None`, or the file writes the field of an object that is not
+    `self`, also with `setattr` (`writes_object_field`).
+  - `held_object` reads nested objects (`a.b.images`) and calls
+    (`make_batch(8).images`). A field typed only `jax.Array` has the shape of the
+    constructor argument, when the class does not write the field itself.
+  - Open: `self.make()`, a class method as a
+    constructor, a string annotation, a field that is a list or a tuple.
+
+- What a call says about its callee (2026-12-27, `Seeded`). Besides shapes, a call
+  gives its callee modules (`param_modules`: a name or a direct `Class(...)`) and
+  plain values (`param_values`: a number, `None`, `True`, `False`).
+  - A module from a parameter annotation or a return annotation has unknown
+    constructor arguments (`["*"]`), so a field default never gives a size.
+  - `v * s` keeps the shape of `v` only when the call passes a number for `s`, or
+    leaves out a default that is a number. The definition alone gives nothing.
+  - `lax.scan` takes a tuple carry and tuple `xs`, item by item, and gives the final
+    carry. `value_and_grad(f, has_aux=True)` gives `((loss, aux), grads)`; `jax.jit`
+    and `equinox.filter_jit` around a function or a transform change nothing.
+  - Several returns (`ctx.returned`, `Event::Return`): each `return` is read at
+    its place, with the shapes that the names have there. The call has a shape
+    when each reachable return has a proven shape and all are equal
+    (`trace_specialized_return`).
+  - `Linear`/`MLP` with the size `"scalar"` have no axis there.
+  - `rearrange` divides a named axis by its known factors: `w//h`.
+  - `for v in x` gives `v` the row of `x` when `x` is provably one array
+    (`Event::Row`). `x` can be a name or a call: `for b in jnp.split(x, 4)`
+    gives the piece (`split_piece`, up to `MAX_SECTIONS` pieces).
+  - The argument is a proof too (`param_args`, `given_argument`). While a call
+    runs the body, a parameter that the body never binds again stands for the
+    expression of its argument. So the checks for one array, an integer array, a
+    mask, a torch tensor, and a numpy `Generator` hold through a parameter.
+  - `param_values` also holds a tuple of integers: `(8, 2)` for `shape`, then
+    `jr.normal(key, shape)`.
+  - The body runs a second time, on the integers of the call and with no hints,
+    when the result names a parameter or has no complete shape (`needs_values`).
+    `fill_hints` puts what only the second run knows into the hints of the first.
+  - An unknown axis of a hint that the body has without a call gets the size that
+    all known calls agree on (`join_body_runs`).
+  - A run that reads a default gives hints that hold for all known calls, but the
+    scope keeps the name of the parameter: `[k, 5]` and not `[3, 5]`.
+  - `cfg.width` of an object made in the file is its integer (`config_integer`).
+  - `a if c else b` has a shape when both sides have the same one.
+  - `x[mask]` with a proven boolean mask is `[?, rest...]` (`is_mask`).
+
+- Containers of arrays (2026-12-27, `analysis/trees.rs`). A dict literal, a
+  `NamedTuple` of the file, and a tuple with one of them in it are a list of
+  paths with a shape each (`ctx.trees`), also as the result of a function, as a
+  `lax.scan` carry, and through `jax.tree.map`. When the file has a statement
+  that can change a dict in place, no dict has shapes (`writes_dicts`). The guard
+  reads this file only: a function of another file that writes into a dict is not
+  seen. `writes_dicts`, `setattr`, and `__dict__` are part of the digest of the
+  incremental plan, so an edit of such a write runs all units again.
+- Library rules (2026-12-27, `known_functions/library.rs`, `analysis/library.rs`).
+  The rules for random generators, signal functions, optax losses, and FFTs. A
+  call that the library refuses gives no shape and no error.
+  - `library_args` writes the arguments before the rule reads them: a proven
+    scalar is `0`, and a proven integer `n` for `arange(n)` is an array `[n]`. An
+    operand that can be a tuple gives nothing.
+  - `generator_method` needs a proven `np.random.Generator`: `default_rng(...)`,
+    a parameter with that annotation, a field with one write, or an argument that
+    is one. `rng.normal(...)` of any other object gives nothing.
+  - Not done: `RandomState`, `multinomial` of numpy, `jax.random.orthogonal`,
+    `jax.random.ball`, and an FFT with `s=` or `axes=`.
 
 - A dim of an array next to a constant of its name (2026-12-22). With `m = 4` in the
   module, `x.shape[0]` of `x: "m 6"` is `m` and never 4, and the size `m` that
@@ -1844,6 +1937,13 @@ false errors on the same sources. Limits: a method of a class is not called,
 a function with a parameter that has no annotation is skipped, and a source
 that needs a fake module does not run. `NDIM_LSP=<binary>` selects the binary.
 Run it only on folders of plain probe files: it executes each file.
+
+Usage gate: `oracle/.venv/bin/python oracle/check.py oracle/usage --complete`
+runs whole programs and fails for each assigned array that has no complete shape.
+`# no shape: <reason>` at the end of a line allows the gap ("depends on the data"
+for a size that no tool can know, else the missing rule), and a mark on a line
+with no gap fails too. A new gap that a user reports first becomes a line in
+`oracle/usage`, and then the rule is written.
 
 Real-code check (a standing gate): `cargo build --release`, then run
 `target/release/ndim-lsp check .` inside real projects (the projects and the

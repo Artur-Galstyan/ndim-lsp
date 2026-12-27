@@ -1916,6 +1916,35 @@ fn replace_last_dim(
     Ok(Some(output_shape))
 }
 
+/// Linear and MLP. The size `"scalar"` of equinox stands for the shape `()`.
+fn apply_linear(
+    name: &str,
+    layer: &str,
+    input: &str,
+    input_shape: &[String],
+    in_size: &str,
+    out_size: &str,
+) -> Result<Option<Vec<String>>, String> {
+    let is_scalar = |size: &str| matches!(size, "\"scalar\"" | "'scalar'");
+    if is_scalar(in_size) {
+        if !input_shape.is_empty() {
+            return Err(format!(
+                "{} layer '{}' expected a scalar input, got rank {} for '{}'",
+                name,
+                layer,
+                input_shape.len(),
+                input
+            ));
+        }
+        return Ok(Some(if is_scalar(out_size) { Vec::new() } else { vec![out_size.to_string()] }));
+    }
+    let output = replace_last_dim(name, layer, input, input_shape, Some(&in_size.to_string()), out_size)?;
+    Ok(match output {
+        Some(output) if is_scalar(out_size) => (output.len() == 1).then(Vec::new),
+        output => output,
+    })
+}
+
 /// Conv and ConvTranspose, channels-first: `[..., C, *spatial]`.
 fn apply_conv_layer(
     kind: &LayerKind,
@@ -2100,7 +2129,7 @@ fn apply_layer_rule(
         LayerKind::Linear {
             in_features,
             out_features,
-        } => replace_last_dim("Linear", layer, input, input_shape, Some(in_features), out_features),
+        } => apply_linear("Linear", layer, input, input_shape, in_features, out_features),
         LayerKind::Conv { .. } | LayerKind::ConvTranspose { .. } => apply_conv_layer(kind, layer, input, input_shape),
         // torch returns an (output, weights) tuple: no shape here; tuple
         // unpacking is handled in analysis::tuple_rhs_shapes. equinox returns
@@ -2430,7 +2459,7 @@ fn apply_layer_rule(
         }
         // equinox.nn.MLP: last-dim transform, same rule as Linear.
         LayerKind::Mlp { in_size, out_size } => {
-            replace_last_dim("MLP", layer, input, input_shape, Some(in_size), out_size)
+            apply_linear("MLP", layer, input, input_shape, in_size, out_size)
         }
         // torch.nn.Unfold: channels-first (C, H, W) / (N, C, H, W) ->
         // (C*kh*kw, L) / (N, C*kh*kw, L), L = num_blocks_h * num_blocks_w.

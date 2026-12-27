@@ -24,7 +24,7 @@ use tree_sitter::Node;
 
 use super::modules::{KEYWORDS, PROBE_FUNCTION};
 use super::{
-    NameBinding, ShapeCtx, collect_name_values, function_scope, literal_constant, nearest_binding,
+    NameBinding, ShapeCtx, collect_name_values, defining_class, function_scope, literal_constant, name_module, nearest_binding,
     normalize_dim,
 };
 use crate::layers::{PADDING_NAME, UNPROVEN_DIM, map_layer_dims};
@@ -501,18 +501,46 @@ impl ShapeCtx<'_> {
         unbound.then(|| self.constant_before(class, name)).flatten()
     }
 
-    /// `<object>.<field>`: a size that the caller gives, when `object` is a
-    /// parameter whose default is an instance of a class of this file with an
-    /// `int` field `field` (`cfg: Cfg = Cfg()` and `cfg.n`).
+    /// The integer default of parameter `name` of `function`: a literal, or a
+    /// constant (`size: int = IMG_SIZE`), which Python reads where the `def`
+    /// stands.
+    pub(super) fn default_integer(&self, function: Node, name: &str) -> Option<String> {
+        integer_default(function, name, self.text).or_else(|| {
+            let value = parameter(function, name, self.text)?.child_by_field_name("value")?;
+            let constant = self.text.get(value.byte_range()).filter(|_| value.kind() == "identifier")?;
+            match defining_class(function) {
+                Some(class) => self.class_body_constant(class, constant),
+                None => self.constant_before(function, constant),
+            }
+        })
+    }
+
+    /// `<object>.<field>`: the integer of an object that this file makes
+    /// (`cfg = Cfg(n=3)`), or a size that the caller gives, when `object` is a
+    /// parameter of a class of this file with an `int` field `field`
+    /// (`cfg: Cfg` and `cfg.n`).
     fn config_field_value(&self, word: &str, at: Node) -> Value {
         let Some((object, field)) = word.split_once('.').filter(|(_, field)| !field.contains('.')) else {
             return Value::Unproven;
         };
         let (owner, _) = nearest_binding(at, object, self);
-        let held = owner.kind() == "function_definition"
-            && function_scope(owner, self).is_some_and(|idx| self.scopes[idx].all_params.iter().any(|p| p == object))
-            && self.parameter_instance(owner, object).is_some_and(|class| self.is_int_config_field(class, field));
-        if held { Value::Free(word.to_string()) } else { Value::Unproven }
+        let parameter = owner.kind() == "function_definition"
+            && function_scope(owner, self).is_some_and(|idx| self.scopes[idx].all_params.iter().any(|p| p == object));
+        if !parameter {
+            let config = name_module(at, object, self);
+            return config.and_then(|config| self.config_integer(&config, field)).map_or(Value::Unproven, Value::Integer);
+        }
+        let class = self.parameter_instance(owner, object).or_else(|| self.parameter_class(owner, object));
+        if class.is_some_and(|class| self.is_int_config_field(class, field)) { Value::Free(word.to_string()) } else { Value::Unproven }
+    }
+
+    /// The class of this file that is the annotation of the parameter `name` of
+    /// `function`, when the body never binds the name again.
+    fn parameter_class(&self, function: Node, name: &str) -> Option<(usize, usize)> {
+        let class = self.hierarchy.class_named(parameter_annotation(function, name, self.text)?)?;
+        let (mut values, mut bound) = (Vec::new(), false);
+        let kept = collect_name_values(function.child_by_field_name("body")?, name, self.text, &mut values, &mut bound) && !bound;
+        kept.then_some(class)
     }
 
     /// Whether `node`, `<object>.<field>`, reads an `int` field of an instance
@@ -747,7 +775,7 @@ impl ShapeCtx<'_> {
 }
 
 /// `text` with each name that `value` knows replaced by its value.
-fn replace_words(text: &str, value: &dyn Fn(&str) -> Option<String>) -> String {
+pub(super) fn replace_words(text: &str, value: &dyn Fn(&str) -> Option<String>) -> String {
     let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -762,7 +790,7 @@ fn replace_words(text: &str, value: &dyn Fn(&str) -> Option<String>) -> String {
 }
 
 /// The node of parameter `name` of `function`.
-fn parameter<'t>(function: Node<'t>, name: &str, text: &str) -> Option<Node<'t>> {
+pub(super) fn parameter<'t>(function: Node<'t>, name: &str, text: &str) -> Option<Node<'t>> {
     let parameters = function.child_by_field_name("parameters")?;
     (0..parameters.named_child_count()).filter_map(|i| parameters.named_child(i as u32)).find(|parameter| {
         let target = match parameter.kind() {
@@ -775,12 +803,17 @@ fn parameter<'t>(function: Node<'t>, name: &str, text: &str) -> Option<Node<'t>>
 }
 
 /// The integer literal that is the default of parameter `name` of `function`.
-pub(super) fn integer_default(function: Node, name: &str, text: &str) -> Option<String> {
+fn integer_default(function: Node, name: &str, text: &str) -> Option<String> {
     let value = parameter(function, name, text)?.child_by_field_name("value")?;
     let literal: String = text.get(value.byte_range())?.split_whitespace().collect();
     let digits = literal.strip_prefix('-').unwrap_or(&literal);
     let integer = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
     (matches!(value.kind(), "integer" | "unary_operator") && integer).then_some(literal)
+}
+
+/// The source of the default of parameter `name` of `function`.
+pub(super) fn default_text<'s>(function: Node, name: &str, text: &'s str) -> Option<&'s str> {
+    text.get(parameter(function, name, text)?.child_by_field_name("value")?.byte_range())
 }
 
 /// Whether parameter `name` of `function` has a string as its default.

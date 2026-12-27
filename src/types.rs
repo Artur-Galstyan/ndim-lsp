@@ -49,6 +49,15 @@ pub(crate) const FREE_DIM: &str = "__free_";
 /// the file does not give. The reader sees `?`.
 pub(crate) const UNKNOWN_DIM: &str = "__free_?";
 
+/// Stands between a free name and the object whose field has it as a dim:
+/// `__free_n__held_by_0_batch` is the size `n` of the object `batch` of scope 0.
+/// The `n` of another object is another size. The reader sees `n`.
+pub(crate) const OWNER_MARK: &str = "__held_by_";
+
+/// Ends a name with `OWNER_MARK` that the scope also has as a variable. The
+/// reader sees `?`, because `n` would mean the variable.
+pub(crate) const HIDDEN_NAME: &str = "__hidden";
+
 /// Ends a name in the text of an argument that a shape gave (`x.shape[0]` of a
 /// dim `m`), when the scope also has a constant `m`: the dim is not the
 /// constant. No Python name holds this character, and the rules read it as a
@@ -219,6 +228,7 @@ pub(crate) fn has_mark(text: &str) -> bool {
     [
         FREE_DIM,
         LITERAL_DIM,
+        OWNER_MARK,
         crate::layers::UNPROVEN_DIM,
         crate::layers::PADDING_NAME,
         "__synth_",
@@ -265,8 +275,8 @@ pub(crate) fn literal_mark(source: &str, value: i64) -> String {
     }
 }
 
-/// `text` as a reader sees it: a `LITERAL_DIM` name is its integer, and a free
-/// name is the name.
+/// `text` where a `LITERAL_DIM` name is its integer, and a free name is the
+/// name.
 fn without_dim_marks(text: &str) -> String {
     let mut text = text.to_string();
     while let Some(end) = text.find(LITERAL_DIM) {
@@ -274,6 +284,37 @@ fn without_dim_marks(text: &str) -> String {
         text.replace_range(start..end + LITERAL_DIM.len(), "");
     }
     text.replace(FREE_DIM, "")
+}
+
+/// `text` as a reader sees it: `without_dim_marks`, and no owner of a name.
+fn without_marks(text: &str) -> String {
+    let mut text = without_dim_marks(text);
+    while let Some(start) = text.find(OWNER_MARK) {
+        let end = text[start..].find(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(text.len(), |end| start + end);
+        text.replace_range(start..end, "");
+    }
+    text
+}
+
+/// `shape` as a reader sees it. The dims `n` of two objects are two sizes, so in
+/// one shape they are `?`, not one name. So is a dim with `HIDDEN_NAME`.
+fn show_shape(shape: &mut [String]) {
+    if shape.iter().any(|dim| dim.contains(OWNER_MARK)) {
+        let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+        let words = |dim: &str| -> Vec<String> {
+            dim.split(|c| !is_word(c)).map(|word| word.strip_prefix(FREE_DIM).unwrap_or(word).to_string()).collect()
+        };
+        let base = |word: &str| word.split(OWNER_MARK).next().unwrap_or(word).to_string();
+        let all: Vec<String> = shape.iter().flat_map(|dim| words(dim)).collect();
+        let two_sizes = |word: &String| {
+            word.contains(OWNER_MARK)
+                && (word.ends_with(HIDDEN_NAME) || all.iter().any(|other| other != word && base(other) == base(word)))
+        };
+        for dim in shape.iter_mut().filter(|dim| words(dim).iter().any(two_sizes)) {
+            *dim = UNKNOWN_DIM.to_string();
+        }
+    }
+    shape.iter_mut().filter(|dim| dim.contains(FREE_DIM)).for_each(|dim| *dim = without_marks(dim));
 }
 
 /// The value of `text` when it is integers with `+`, `-`, `*`, `//`, and
@@ -743,7 +784,7 @@ mod canonicalize_dim_tests {
 
     #[test]
     fn test_a_mark_is_found_anywhere_in_a_name() {
-        for name in ["__free_k", "n__is_3", "a__unproven", "__padding_p", "__synth_1", "__ellipsis0__"] {
+        for name in ["__free_k", "n__is_3", "n__held_by_0_b", "a__unproven", "__padding_p", "__synth_1", "__ellipsis0__"] {
             assert!(has_mark(name), "{name}");
         }
         for name in ["n", "d_out", "__init__", "_free", "is_3"] {
@@ -1471,6 +1512,8 @@ pub enum KnownFunction {
     /// is the positional argument `at` or `shape=`/`size=`. numpy also takes
     /// one integer, and its `rand`/`randn` take the sizes one by one (`spread`).
     Sampler { at: usize, numpy: bool, spread: bool },
+    /// A rule of `known_functions/library.rs`.
+    Library(crate::known_functions::Library),
     /// `x.expand_as(other)`: the shape of `other`, to which `x` broadcasts.
     ExpandAs,
     Item,
@@ -1775,19 +1818,19 @@ impl LayerShapeAnalysis {
     /// layer of an application keeps it, so it becomes `?` here.
     pub(crate) fn without_free_marks(mut self) -> Self {
         fn clean(text: &mut String) {
-            if text.contains(FREE_DIM) {
-                *text = without_dim_marks(text);
+            if text.contains(FREE_DIM) || text.contains(OWNER_MARK) {
+                *text = without_marks(text);
             }
         }
         for scope in &mut self.scopes {
-            scope.shapes.values_mut().flatten().for_each(clean);
+            scope.shapes.values_mut().for_each(|shape| show_shape(shape));
             scope.declared_dims_mut().for_each(clean);
             for site in &mut scope.dimension_sites {
                 clean(&mut site.value);
             }
         }
         for binding in &mut self.assignment_shapes {
-            binding.shape.iter_mut().for_each(clean);
+            show_shape(&mut binding.shape);
         }
         for error in &mut self.errors {
             clean(&mut error.message);
@@ -1797,7 +1840,7 @@ impl LayerShapeAnalysis {
         }
         for application in &mut self.applications {
             application.kind = map_layer_dims(application.kind.clone(), &|dim| {
-                without_dim_marks(dim)
+                without_marks(dim)
                     .replace(crate::layers::UNPROVEN_DIM, "?")
                     .replace(crate::layers::PADDING_NAME, "")
             });
